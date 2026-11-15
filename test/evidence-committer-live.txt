@@ -1,0 +1,19 @@
+PASS  agent A leases notes/a.md
+PASS  agent A commits its content
+PASS  agent B leases notes/b.md
+PASS  agent B commits its content
+PASS  git gains a commit from the worker
+PASS  git history contains notes/a.md
+PASS  git history contains notes/b.md
+PASS  notes/a.md lands on disk
+PASS  notes/b.md lands on disk
+PASS  notes/a.md content matches what the agent wrote
+PASS  notes/b.md content matches what the agent wrote
+PASS  an idle committer makes no extra commits
+PASS  agent A rewrites with the current etag
+PASS  the working tree picks up the rewrite
+PASS  the rewrite lands as its own commit
+PASS  verify reports no drift between worker and git
+PASS  verify checked both files
+
+17 passed, 0 failed

@@ -1,0 +1,39 @@
+{
+  "name": "leasebox",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WORKSPACE",
+        "class_name": "Workspace"
+      },
+      {
+        "name": "METER",
+        "class_name": "Meter"
+      }
+    ]
+  },
+  "r2_buckets": [
+    {
+      "binding": "CONTENT",
+      "bucket_name": "leasebox-content"
+    }
+  ],
+  "vars": {
+    "GUARDRAILS": "{\"maxR2Bytes\":5000000000,\"maxWorkspaceBytes\":512000000,\"maxWorkspaceFiles\":5000,\"maxDailyWrites\":20000,\"maxDailyMessages\":400000,\"maxLogEntries\":2000,\"maxFileBytes\":512000,\"maxReadsPerMinute\":60}"
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Workspace"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["Meter"]
+    }
+  ]
+}

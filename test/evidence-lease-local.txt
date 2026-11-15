@@ -1,0 +1,27 @@
+PASS  worker responds
+PASS  A acquires lease on new path
+PASS  new path has null etag
+PASS  B is refused the lease
+PASS  refusal names the holder
+PASS  B cannot write while A holds the lease
+PASS  the refusal names the true holder
+PASS  A writes with expectedEtag null
+PASS  etag is a 128-bit content digest
+PASS  B sees the committed version
+PASS  lease holder is visible
+PASS  A releases its lease
+PASS  B now takes the lease
+PASS  B receives the current etag
+PASS  stale etag is refused
+PASS  stale refusal reports the current etag
+PASS  fresh etag commits
+PASS  25 parallel leases on 25 distinct paths all grant
+PASS  25 parallel leases on one path yield exactly one holder
+PASS  short lease granted
+PASS  expired lease is reclaimable
+PASS  expired holder cannot write after takeover
+PASS  listing returns committed files
+PASS  listing shows the live lease holder
+PASS  listing omits leased-but-never-written paths
+
+25 passed, 0 failed

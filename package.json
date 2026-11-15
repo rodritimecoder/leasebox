@@ -1,0 +1,20 @@
+{
+  "name": "leasebox",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "node test/lease.test.mjs && node test/committer.test.mjs && node test/presence.test.mjs && node test/r2split.test.mjs && node test/client-guardrails.test.mjs && node test/guardrails.test.mjs",
+    "committer": "node committer/committer.mjs run",
+    "verify": "node committer/committer.mjs verify",
+    "usage": "node guardrails/usage.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.151.3"
+  }
+}

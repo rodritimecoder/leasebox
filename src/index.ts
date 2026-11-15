@@ -1,0 +1,937 @@
+import { DurableObject } from "cloudflare:workers";
+import { parseLimits, type Limits } from "./meter";
+import type { Env } from "./env";
+import {
+  RunnerHub,
+  isRunnerAttachment,
+  type RunnerStatus,
+  type TurnJob,
+} from "./runner-hub";
+import { ChatStore, handleChatHttp } from "./chats";
+import { PRESENCE_PAGE } from "./ui";
+
+export type LeaseGranted = {
+  ok: true;
+  etag: string | null;
+  version: number;
+  expiresAt: number;
+};
+
+export type LeaseHeld = {
+  ok: false;
+  reason: "held";
+  holder: string;
+  expiresAt: number;
+};
+
+export type LeaseResult = LeaseGranted | LeaseHeld;
+
+export type WriteRefused = {
+  ok: false;
+  reason: "no-lease" | "held-by-other" | "stale" | "too-large" | "quota";
+  holder: string | null;
+  expiresAt: number | null;
+  currentEtag: string | null;
+  currentVersion: number;
+};
+
+export type WriteCommitted = {
+  ok: true;
+  etag: string;
+  version: number;
+};
+
+export type WriteResult = WriteCommitted | WriteRefused;
+
+export type FileRecord = {
+  path: string;
+  etag: string;
+  size: number;
+  version: number;
+  holder: string | null;
+  leaseExpiresAt: number | null;
+};
+
+export type FileView = {
+  path: string;
+  etag: string;
+  size: number;
+  version: number;
+  holder: string | null;
+};
+
+export type ChangeEntry = {
+  seq: number;
+  op: "write" | "delete";
+  path: string;
+  etag: string | null;
+  size: number;
+  version: number;
+  at: number;
+  holder: string;
+};
+
+export type ChangePage = {
+  entries: ChangeEntry[];
+  head: number;
+  hasMore: boolean;
+  resync: boolean;
+  oldestRetained: number;
+  readBudgetExhausted: boolean;
+};
+
+export type ContentView = {
+  path: string;
+  content: string;
+  etag: string;
+  version: number;
+};
+
+export type PresenceEntry = {
+  id: string;
+  name: string;
+  focus: string | null;
+  since: number;
+};
+
+export type RosterMessage = {
+  type: "roster";
+  members: PresenceEntry[];
+};
+
+const LEASE_MIN_MS = 1_000;
+const LEASE_MAX_MS = 300_000;
+const LEASE_KEY_PREFIX = "f:";
+const LOG_KEY_PREFIX = "log:";
+const HEAD_KEY = "head";
+const MAX_CONTENT_BYTES = 512_000;
+const MAX_CHANGE_PAGE = 200;
+const READ_BATCH = 10;
+
+const logKey = (seq: number): string => `${LOG_KEY_PREFIX}${String(seq).padStart(12, "0")}`;
+
+const keyFor = (path: string): string => `${LEASE_KEY_PREFIX}${path}`;
+
+const digest = async (content: string): Promise<string> => {
+  const bytes = new TextEncoder().encode(content);
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(hash)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .slice(0, 16)
+    .join("");
+};
+
+const clampTtl = (ttlMs: number): number =>
+  Math.min(LEASE_MAX_MS, Math.max(LEASE_MIN_MS, Math.trunc(ttlMs)));
+
+const stillHeld = (rec: FileRecord | undefined, now: number): boolean =>
+  rec !== undefined &&
+  rec.holder !== null &&
+  rec.leaseExpiresAt !== null &&
+  rec.leaseExpiresAt > now;
+
+const blobKey = (workspace: string, path: string): string => `${workspace}/${path}`;
+
+const safePath = (path: string): string => {
+  if (path.length === 0 || path.startsWith("/") || path.includes("..")) {
+    throw new Error(`unsafe path: ${path}`);
+  }
+  return path;
+};
+
+export class Workspace extends DurableObject<Env> {
+  private readsThisMinute = 0;
+  private readMinute = 0;
+  private pendingReads = 0;
+
+  private get state(): DurableObjectState {
+    return this.ctx;
+  }
+
+  private workspace(): string {
+    const name = this.state.id.name;
+    if (name === undefined) {
+      throw new Error("durable object is not bound to a workspace name");
+    }
+    return name;
+  }
+
+  private limits(): Limits {
+    return parseLimits(this.env.GUARDRAILS);
+  }
+
+  private async chargeWrite(bytes: number, fileDelta: number): Promise<WriteRefused | null> {
+    const charge = await this.env.METER.getByName("account").chargeWrite(
+      this.workspace(),
+      bytes,
+      fileDelta,
+    );
+    if (charge.ok) return null;
+    return {
+      ok: false,
+      reason: "quota",
+      holder: null,
+      expiresAt: null,
+      currentEtag: null,
+      currentVersion: 0,
+    };
+  }
+
+  private async pruneLog(head: number): Promise<void> {
+    const limits = this.limits();
+    const oldest = (await this.state.storage.get<number>("oldest")) ?? 1;
+    const target = head - limits.maxLogEntries + 1;
+    for (let seq = oldest; seq < target; seq += 1) {
+      await this.state.storage.delete(logKey(seq));
+    }
+    if (target > oldest) {
+      await this.state.storage.put<number>("oldest", target);
+    }
+  }
+
+  async lease(path: string, holder: string, ttlMs: number): Promise<LeaseResult> {
+    const now = Date.now();
+    const rec = await this.state.storage.get<FileRecord>(keyFor(path));
+
+    if (stillHeld(rec, now) && rec !== undefined && rec.holder !== holder) {
+      return {
+        ok: false,
+        reason: "held",
+        holder: rec.holder ?? "",
+        expiresAt: rec.leaseExpiresAt ?? 0,
+      };
+    }
+
+    const expiresAt = now + clampTtl(ttlMs);
+    await this.state.storage.put<FileRecord>(keyFor(path), {
+      path,
+      etag: rec?.etag ?? "",
+      size: rec?.size ?? 0,
+      version: rec?.version ?? 0,
+      holder,
+      leaseExpiresAt: expiresAt,
+    });
+
+    return {
+      ok: true,
+      etag: rec?.etag ? rec.etag : null,
+      version: rec?.version ?? 0,
+      expiresAt,
+    };
+  }
+
+  async release(path: string, holder: string): Promise<{ ok: boolean }> {
+    const rec = await this.state.storage.get<FileRecord>(keyFor(path));
+    if (rec === undefined || rec.holder !== holder) {
+      return { ok: false };
+    }
+    await this.state.storage.put<FileRecord>(keyFor(path), {
+      ...rec,
+      holder: null,
+      leaseExpiresAt: null,
+    });
+    return { ok: true };
+  }
+
+  async read(path: string): Promise<FileView | null> {
+    const rec = await this.state.storage.get<FileRecord>(keyFor(path));
+    if (rec === undefined || rec.version === 0) {
+      return null;
+    }
+    return {
+      path: rec.path,
+      etag: rec.etag,
+      size: rec.size,
+      version: rec.version,
+      holder: stillHeld(rec, Date.now()) ? rec.holder : null,
+    };
+  }
+
+  async write(
+    path: string,
+    holder: string,
+    expectedEtag: string | null,
+    content: string,
+  ): Promise<WriteResult> {
+    if (new TextEncoder().encode(content).byteLength > MAX_CONTENT_BYTES) {
+      return {
+        ok: false,
+        reason: "too-large",
+        holder: null,
+        expiresAt: null,
+        currentEtag: null,
+        currentVersion: 0,
+      };
+    }
+    const now = Date.now();
+    const rec = await this.state.storage.get<FileRecord>(keyFor(path));
+    const currentEtag = rec?.etag ? rec.etag : null;
+    const currentVersion = rec?.version ?? 0;
+    const held = stillHeld(rec, now);
+
+    const refuse = (reason: WriteRefused["reason"]): WriteRefused => ({
+      ok: false,
+      reason,
+      holder: held && rec !== undefined ? rec.holder : null,
+      expiresAt: held && rec !== undefined ? rec.leaseExpiresAt : null,
+      currentEtag,
+      currentVersion,
+    });
+
+    if (rec === undefined || rec.holder === null || !held) {
+      return refuse("no-lease");
+    }
+    if (rec.holder !== holder) {
+      return refuse("held-by-other");
+    }
+    if (currentEtag !== expectedEtag) {
+      return refuse("stale");
+    }
+
+    const etag = await digest(content);
+    const version = currentVersion + 1;
+    const size = new TextEncoder().encode(content).byteLength;
+    const head = (await this.state.storage.get<number>(HEAD_KEY)) ?? 0;
+    const seq = head + 1;
+    const workspace = this.workspace();
+
+    const fileDelta = currentVersion === 0 ? 1 : 0;
+    const charged = await this.chargeWrite(size, fileDelta);
+    if (charged !== null) {
+      return charged;
+    }
+
+    try {
+      await this.env.CONTENT.put(blobKey(workspace, path), content, {
+        httpMetadata: { contentType: "text/plain; charset=utf-8" },
+        customMetadata: { etag, version: String(version) },
+      });
+    } catch (error) {
+      await this.env.METER.getByName("account").chargeDelete(workspace, size);
+      throw error;
+    }
+
+    await this.state.storage.put<ChangeEntry>(logKey(seq), {
+      seq,
+      op: "write",
+      path,
+      etag,
+      size,
+      version,
+      at: now,
+      holder,
+    });
+    await this.state.storage.put<number>(HEAD_KEY, seq);
+    await this.state.storage.put<FileRecord>(keyFor(path), {
+      path,
+      etag,
+      size,
+      version,
+      holder,
+      leaseExpiresAt: rec.leaseExpiresAt,
+    });
+    await this.pruneLog(seq);
+
+    return { ok: true, etag, version };
+  }
+
+  async remove(path: string, holder: string): Promise<WriteResult> {
+    const now = Date.now();
+    const rec = await this.state.storage.get<FileRecord>(keyFor(path));
+    const currentEtag = rec?.etag ? rec.etag : null;
+    const currentVersion = rec?.version ?? 0;
+    const held = stillHeld(rec, now);
+
+    const refuse = (reason: WriteRefused["reason"]): WriteRefused => ({
+      ok: false,
+      reason,
+      holder: held && rec !== undefined ? rec.holder : null,
+      expiresAt: held && rec !== undefined ? rec.leaseExpiresAt : null,
+      currentEtag,
+      currentVersion,
+    });
+
+    if (rec === undefined || rec.holder === null || !held) {
+      return refuse("no-lease");
+    }
+    if (rec.holder !== holder) {
+      return refuse("held-by-other");
+    }
+
+    const head = (await this.state.storage.get<number>(HEAD_KEY)) ?? 0;
+    const seq = head + 1;
+    const workspace = this.workspace();
+
+    await this.env.CONTENT.delete(blobKey(workspace, path));
+    await this.env.METER.getByName("account").chargeDelete(workspace, rec.size);
+    await this.state.storage.put<ChangeEntry>(logKey(seq), {
+      seq,
+      op: "delete",
+      path,
+      etag: null,
+      size: 0,
+      version: currentVersion,
+      at: now,
+      holder,
+    });
+    await this.state.storage.put<number>(HEAD_KEY, seq);
+    await this.state.storage.delete(keyFor(path));
+
+    return { ok: true, etag: "", version: currentVersion };
+  }
+
+  async content(path: string): Promise<ContentView | null> {
+    const rec = await this.state.storage.get<FileRecord>(keyFor(path));
+    if (rec === undefined || rec.version === 0) {
+      return null;
+    }
+    const object = await this.env.CONTENT.get(blobKey(this.workspace(), path));
+    if (object === null) {
+      return null;
+    }
+    return {
+      path,
+      content: await object.text(),
+      etag: rec.etag,
+      version: rec.version,
+    };
+  }
+
+  async changes(since: number, limit: number): Promise<ChangePage> {
+    const limits = this.limits();
+    if (!this.takeReadToken()) {
+      return {
+        entries: [],
+        head: (await this.state.storage.get<number>(HEAD_KEY)) ?? 0,
+        hasMore: false,
+        resync: false,
+        oldestRetained: (await this.state.storage.get<number>("oldest")) ?? 1,
+        readBudgetExhausted: true,
+      };
+    }
+    if (!(await this.chargeReads())) {
+      return {
+        entries: [],
+        head: (await this.state.storage.get<number>(HEAD_KEY)) ?? 0,
+        hasMore: false,
+        resync: false,
+        oldestRetained: (await this.state.storage.get<number>("oldest")) ?? 1,
+        readBudgetExhausted: true,
+      };
+    }
+    const head = (await this.state.storage.get<number>(HEAD_KEY)) ?? 0;
+    const oldest = (await this.state.storage.get<number>("oldest")) ?? 1;
+    const capped = Math.min(Math.max(limit, 1), MAX_CHANGE_PAGE);
+    const listed = await this.state.storage.list<ChangeEntry>({
+      prefix: LOG_KEY_PREFIX,
+      startAfter: logKey(since),
+      limit: capped + 1,
+    });
+    const values = [...listed.values()];
+    const hasMore = values.length > capped;
+    return {
+      entries: values.slice(0, capped),
+      head,
+      hasMore,
+      resync: since < oldest - 1,
+      oldestRetained: oldest,
+      readBudgetExhausted: false,
+    };
+  }
+
+  private takeReadToken(): boolean {
+    const now = Date.now();
+    const minute = Math.floor(now / 60_000);
+    if (this.readMinute !== minute) {
+      this.readMinute = minute;
+      this.readsThisMinute = 0;
+    }
+    if (this.readsThisMinute >= this.limits().maxReadsPerMinute) {
+      return false;
+    }
+    this.readsThisMinute += 1;
+    return true;
+  }
+
+  private async chargeReads(): Promise<boolean> {
+    this.pendingReads += 1;
+    if (this.pendingReads < READ_BATCH) {
+      return true;
+    }
+    const batch = this.pendingReads;
+    this.pendingReads = 0;
+    const charge = await this.env.METER.getByName("account").chargeReads(this.workspace(), batch);
+    return charge.ok;
+  }
+
+  async list(): Promise<FileView[]> {
+    const entries = await this.state.storage.list<FileRecord>({
+      prefix: LEASE_KEY_PREFIX,
+    });
+    const now = Date.now();
+    return [...entries.values()]
+      .filter((rec) => rec.version > 0)
+      .map((rec) => ({
+        path: rec.path,
+        etag: rec.etag,
+        size: rec.size,
+        version: rec.version,
+        holder: stillHeld(rec, now) ? rec.holder : null,
+      }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  private runnerHub?: RunnerHub;
+  private chatStoreInstance?: ChatStore;
+
+  private get chatStore(): ChatStore {
+    if (this.chatStoreInstance === undefined) {
+      this.chatStoreInstance = new ChatStore(this.state, this.env, this.workspace(), (payload) => {
+        if (
+          typeof payload === "object" &&
+          payload !== null &&
+          (payload as { event?: unknown }).event === "updated"
+        ) {
+          this.broadcastJson(payload);
+        }
+      });
+    }
+    return this.chatStoreInstance;
+  }
+
+  private get hub(): RunnerHub {
+    if (this.runnerHub === undefined) {
+      this.runnerHub = new RunnerHub({
+        storage: this.state.storage,
+        getSockets: () => this.state.getWebSockets(),
+        acceptWebSocket: (ws, tags) => this.state.acceptWebSocket(ws, tags),
+        workspace: () => this.workspace(),
+        content: this.env.CONTENT,
+        chargeMessages: async (count) => {
+          const res = await this.env.METER.getByName("account").chargeMessages(count);
+          return res.ok;
+        },
+        chargeWrite: async (bytes, fileDelta) => {
+          const res = await this.env.METER.getByName("account").chargeWrite(
+            this.workspace(),
+            bytes,
+            fileDelta,
+          );
+          return res.ok;
+        },
+        onTurnDone: async (event) => {
+          const meta = await this.chatStore.completeTurn({
+            chatId: event.chatId,
+            jobId: event.jobId,
+            opencodeSessionId: event.opencodeSessionId,
+            text: event.text,
+            toolEvents: event.toolEvents.map((ev) => ({
+              kind: ev.status ?? "tool",
+              label: ev.title ?? ev.tool,
+            })),
+          });
+          if (meta !== null && meta.status === "error" && typeof meta.error === "string") {
+            return { error: meta.error };
+          }
+        },
+        onTurnError: async (event) => {
+          await this.chatStore.failTurn({
+            chatId: event.chatId,
+            jobId: event.jobId,
+            error: event.error,
+          });
+        },
+      });
+    }
+    return this.runnerHub;
+  }
+
+  async runnerStatus(): Promise<RunnerStatus> {
+    return this.hub.status();
+  }
+
+  async enqueueRunnerJob(job: TurnJob): Promise<{ ok: true; job: TurnJob; dispatched: boolean }> {
+    return this.hub.enqueueJob(job);
+  }
+
+  async roster(): Promise<PresenceEntry[]> {
+    return this.members();
+  }
+
+  private presenceSockets(): WebSocket[] {
+    return this.state
+      .getWebSockets()
+      .filter((ws) => !isRunnerAttachment(ws.deserializeAttachment()));
+  }
+
+  private members(exclude?: WebSocket): PresenceEntry[] {
+    return this.state
+      .getWebSockets()
+      .filter((ws) => ws !== exclude)
+      .map((ws) => ws.deserializeAttachment() as PresenceEntry | { role: string } | null)
+      .filter((entry): entry is PresenceEntry => entry !== null && !isRunnerAttachment(entry));
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith("/runner")) {
+      return this.hub.handleUpgrade(request);
+    }
+    const parts = url.pathname.split("/").filter((p) => p.length > 0);
+    const action = parts.slice(2).join("/");
+    if (
+      (action === "chats" && request.method === "GET") ||
+      (action === "chat" && (request.method === "GET" || request.method === "POST")) ||
+      (action === "chat/turn" && request.method === "POST")
+    ) {
+      const chatRes = await handleChatHttp(request, this.chatStore, action, url);
+      if (chatRes !== null) {
+        if (action === "chat/turn" && request.method === "POST" && chatRes.ok) {
+          const cloned = chatRes.clone();
+          const payload = (await cloned.json()) as { job?: TurnJob };
+          if (payload.job !== undefined) {
+            await this.hub.enqueueJob(payload.job);
+          }
+        }
+        return chatRes;
+      }
+    }
+    if (request.headers.get("Upgrade") !== "websocket") {
+      return new Response("expected a websocket upgrade", { status: 426 });
+    }
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    const id = crypto.randomUUID();
+    const name = url.searchParams.get("name") ?? id.slice(0, 8);
+    this.state.acceptWebSocket(server);
+    server.serializeAttachment({ id, name, focus: null, since: Date.now() } satisfies PresenceEntry);
+    this.broadcast();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (isRunnerAttachment(ws.deserializeAttachment())) {
+      await this.hub.handleMessage(ws, message);
+      return;
+    }
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null) return;
+    const focus = (parsed as { focus?: unknown }).focus;
+    if (typeof focus !== "string") return;
+    const current = ws.deserializeAttachment() as PresenceEntry | null;
+    if (current === null || isRunnerAttachment(current)) return;
+    const next: PresenceEntry = { ...current, focus };
+    ws.serializeAttachment(next);
+    this.broadcast();
+  }
+
+  override async webSocketClose(ws: WebSocket): Promise<void> {
+    if (isRunnerAttachment(ws.deserializeAttachment())) {
+      await this.hub.handleClose(ws);
+      return;
+    }
+    this.broadcast(ws);
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    if (isRunnerAttachment(ws.deserializeAttachment())) {
+      await this.hub.handleClose(ws);
+      return;
+    }
+    this.broadcast(ws);
+  }
+
+  private broadcastJson(message: unknown, exclude?: WebSocket): void {
+    const sockets = this.presenceSockets().filter((ws) => ws !== exclude);
+    if (sockets.length === 0) return;
+    const payload = JSON.stringify(message);
+    void this.env.METER.getByName("account").chargeMessages(sockets.length).then((charge) => {
+      if (!charge.ok) return;
+      for (const ws of sockets) {
+        try {
+          ws.send(payload);
+        } catch {
+          // socket already closed
+        }
+      }
+    });
+  }
+
+  private broadcast(exclude?: WebSocket): void {
+    const members = this.members(exclude);
+    this.broadcastJson({ type: "roster", members } satisfies RosterMessage, exclude);
+  }
+}
+
+type Body = Record<string, unknown>;
+
+const isBody = (value: unknown): value is Body =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const str = (body: Body, key: string): string | null => {
+  const value = body[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+};
+
+const pathOk = (path: string): boolean =>
+  path.length > 0 &&
+  !path.startsWith("/") &&
+  !path.includes("..") &&
+  path !== "_chats" &&
+  !path.startsWith("_chats/");
+
+const num = (body: Body, key: string, fallback: number): number => {
+  const value = body[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+};
+
+const qnum = (params: URLSearchParams, key: string, fallback: number): number => {
+  const raw = params.get(key);
+  if (raw === null) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "access-control-allow-headers": "content-type, authorization",
+};
+
+const json = (payload: unknown, status = 200): Response =>
+  new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json", ...CORS_HEADERS },
+  });
+
+const bad = (error: string, status = 400): Response => json({ error }, status);
+
+const readBody = async (request: Request): Promise<Body | null> => {
+  try {
+    const parsed: unknown = await request.json();
+    return isBody(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+export { Meter } from "./meter";
+export type { Limits } from "./meter";
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (env.LEASEBOX_TOKEN !== undefined && env.LEASEBOX_TOKEN.length > 0) {
+      const url0 = new URL(request.url);
+      if (url0.pathname.startsWith("/v1")) {
+        const auth = request.headers.get("authorization") ?? "";
+        const expected = `Bearer ${env.LEASEBOX_TOKEN}`;
+        const queryToken = url0.searchParams.get("token");
+        const ok = auth === expected || queryToken === env.LEASEBOX_TOKEN;
+        if (!ok) {
+          return json({ error: "unauthorized" }, 401);
+        }
+      }
+    }
+
+    const url = new URL(request.url);
+    const parts = url.pathname.split("/").filter((p) => p.length > 0);
+
+    if (parts.length === 0 && request.method === "GET") {
+      return new Response(PRESENCE_PAGE, {
+        headers: { "content-type": "text/html; charset=utf-8", ...CORS_HEADERS },
+      });
+    }
+
+    if (parts.length < 2 || parts[0] !== "v1") {
+      return json({
+        service: "leasebox",
+        model: "one durable object per workspace; leases gate writes; etag gates staleness",
+        routes: [
+          "GET  /v1/:ws/files",
+          "GET  /v1/:ws/file?path=",
+          "GET  /v1/:ws/content?path=",
+          "GET  /v1/:ws/changes?since=&limit=",
+          "POST /v1/:ws/lease   {path, holder, ttlMs?}",
+          "DEL  /v1/:ws/lease   {path, holder}",
+          "PUT  /v1/:ws/file    {path, holder, expectedEtag, content}",
+          "GET  /v1/:ws/chats",
+          "GET  /v1/:ws/chat?id=",
+          "POST /v1/:ws/chat    {author, title?, parentChatId?, upToTurn?}",
+          "POST /v1/:ws/chat/turn {chatId, author, prompt, files?, agent?, model?}",
+          "WS   /v1/:ws/runner",
+          "GET  /v1/:ws/runner/status",
+        ],
+      });
+    }
+
+    const ws = parts[1];
+    if (ws === undefined) return bad("workspace required");
+
+    if (ws === "__usage" && request.method === "GET") {
+      const meter = env.METER.getByName("account");
+      const usage = await meter.usage();
+      const totals = await meter.workspaceTotals(url.searchParams.get("ws") ?? "");
+      return json({
+        limits: parseLimits(env.GUARDRAILS),
+        account: usage,
+        workspace: totals,
+      });
+    }
+
+    const action = parts.slice(2).join("/");
+    const stub = env.WORKSPACE.getByName(ws);
+
+    if (action === "presence" && request.headers.get("Upgrade") === "websocket") {
+      return stub.fetch(request);
+    }
+
+    if (action === "presence" && request.method === "GET") {
+      return json({ members: await stub.roster() });
+    }
+
+    if (action === "runner" && request.headers.get("Upgrade") === "websocket") {
+      return stub.fetch(request);
+    }
+
+    if (action === "runner/status" && request.method === "GET") {
+      return json(await stub.runnerStatus());
+    }
+
+    if (
+      (action === "chats" && request.method === "GET") ||
+      (action === "chat" && (request.method === "GET" || request.method === "POST")) ||
+      (action === "chat/turn" && request.method === "POST")
+    ) {
+      return stub.fetch(request);
+    }
+
+    if (action === "runner/test-job" && request.method === "POST") {
+      const body = await readBody(request);
+      if (body === null) return bad("json body required");
+      const chatId = str(body, "chatId");
+      const prompt = str(body, "prompt");
+      if (chatId === null || prompt === null) return bad("chatId and prompt required");
+      const job: TurnJob = {
+        jobId: str(body, "jobId") ?? crypto.randomUUID(),
+        chatId,
+        prompt,
+        createdAt: Date.now(),
+      };
+      const opencodeSessionId = str(body, "opencodeSessionId");
+      if (opencodeSessionId !== null) job.opencodeSessionId = opencodeSessionId;
+      if (typeof body["isForkFirstTurn"] === "boolean") {
+        job.isForkFirstTurn = body["isForkFirstTurn"];
+      }
+      const parentSessionId = str(body, "parentSessionId");
+      if (parentSessionId !== null) job.parentSessionId = parentSessionId;
+      if (Array.isArray(body["files"])) {
+        job.files = body["files"].filter((f): f is string => typeof f === "string" && pathOk(f));
+      }
+      const agent = str(body, "agent");
+      if (agent !== null) job.agent = agent;
+      const model = str(body, "model");
+      if (model !== null) job.model = model;
+      return json(await stub.enqueueRunnerJob(job));
+    }
+
+    if (action === "files" && request.method === "GET") {
+      return json(await stub.list());
+    }
+
+    if (action === "file" && request.method === "GET") {
+      const path = url.searchParams.get("path");
+      if (path === null || !pathOk(path)) return bad("path required");
+      const record = await stub.read(path);
+      return record === null ? bad("not found", 404) : json(record);
+    }
+
+    if (action === "content" && request.method === "GET") {
+      const path = url.searchParams.get("path");
+      if (path === null || !pathOk(path)) return bad("path required");
+      const content = await stub.content(path);
+      return content === null ? bad("not found", 404) : json(content);
+    }
+
+    if (action === "changes" && request.method === "GET") {
+      const since = qnum(url.searchParams, "since", 0);
+      const limit = qnum(url.searchParams, "limit", 100);
+      const page = await stub.changes(since, limit);
+      if (page.readBudgetExhausted) {
+        return json({ error: "read budget exhausted", limits: parseLimits(env.GUARDRAILS) }, 429);
+      }
+      return json(page);
+    }
+
+    if (action === "lease" && request.method === "POST") {
+      const body = await readBody(request);
+      if (body === null) return bad("json body required");
+      const path = str(body, "path");
+      const holder = str(body, "holder");
+      if (path === null || holder === null) return bad("path and holder required");
+      if (!pathOk(path)) return bad("unsafe path");
+      const result = await stub.lease(path, holder, num(body, "ttlMs", 30_000));
+      return json(result, result.ok ? 200 : 409);
+    }
+
+    if (action === "lease" && request.method === "DELETE") {
+      const body = await readBody(request);
+      if (body === null) return bad("json body required");
+      const path = str(body, "path");
+      const holder = str(body, "holder");
+      if (path === null || holder === null) return bad("path and holder required");
+      const result = await stub.release(path, holder);
+      return json(result, result.ok ? 200 : 409);
+    }
+
+    if (action === "file" && request.method === "PUT") {
+      const body = await readBody(request);
+      if (body === null) return bad("json body required");
+      const path = str(body, "path");
+      const holder = str(body, "holder");
+      const content = body["content"];
+      if (path === null || holder === null || typeof content !== "string") {
+        return bad("path, holder and content required");
+      }
+      if (!pathOk(path)) return bad("unsafe path");
+      const raw = body["expectedEtag"];
+      if (raw !== null && typeof raw !== "string") {
+        return bad("expectedEtag must be a string or null");
+      }
+      const result = await stub.write(path, holder, raw, content);
+      if (result.ok) return json(result);
+      if (result.reason === "too-large") return json(result, 413);
+      if (result.reason === "quota") {
+        return json({ ...result, limits: parseLimits(env.GUARDRAILS) }, 429);
+      }
+      const status = result.reason === "held-by-other" ? 423 : result.reason === "stale" ? 409 : 403;
+      return json(result, status);
+    }
+
+    if (action === "file" && request.method === "DELETE") {
+      const body = await readBody(request);
+      if (body === null) return bad("json body required");
+      const path = str(body, "path");
+      const holder = str(body, "holder");
+      if (path === null || holder === null) return bad("path and holder required");
+      if (!pathOk(path)) return bad("unsafe path");
+      const result = await stub.remove(path, holder);
+      if (result.ok) return json(result);
+      const status = result.reason === "held-by-other" ? 423 : 403;
+      return json(result, status);
+    }
+
+    return bad("no such route", 404);
+  },
+} satisfies ExportedHandler<Env>;

@@ -1,0 +1,11 @@
+PASS  presence page is served
+PASS  all three clients see a roster of three
+PASS  the roster carries names
+PASS  an idle roster sends nothing further
+PASS  a focus change reaches the other clients
+PASS  one focus change costs exactly one broadcast
+PASS  closing a socket removes the member
+PASS  the departed member is gone by name
+PASS  the server holds the same roster over HTTP
+
+9 passed, 0 failed

@@ -1,0 +1,6 @@
+node_modules/
+.wrangler/
+.cloudflare/
+.apiv/
+.leasebox-state.json
+.leasebox-runner-state.json

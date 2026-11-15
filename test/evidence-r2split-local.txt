@@ -1,0 +1,21 @@
+PASS  lease granted
+PASS  write accepted
+PASS  the change log records the write
+PASS  the change log carries no bytes
+PASS  the change log carries the etag
+PASS  the change log carries the size
+PASS  the change log carries no payload-sized field
+PASS  the file list holds metadata only
+PASS  the file list exposes no content field
+PASS  content is served from the blob store
+PASS  delete accepted under the lease
+PASS  the blob is gone after delete
+PASS  the change log records the delete
+PASS  second lease granted
+PASS  the committer ran
+PASS  the surviving file is materialized
+PASS  the surviving file has the right bytes
+PASS  the deleted file is not materialized
+PASS  git tracks only the surviving file
+
+19 passed, 0 failed
