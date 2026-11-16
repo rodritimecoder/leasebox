@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: typecheck + hermetic suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      # guardrails, meter-invariants and runner spawn their own `wrangler dev`
+      # on a free port with a temporary persist dir; lease, committer, presence,
+      # r2split, client-guardrails and chat-fork (live routes) talk to
+      # LEASEBOX_URL, so one local worker is started here for them.
+      # test/e2e.test.mjs is deliberately NOT run: it drives a 2-user Playwright
+      # browser session, Playwright is not a dependency of this repo, and the
+      # suite needs a browser install. Run it manually.
+      - name: Worker (local)
+        run: |
+          setsid nohup npx wrangler dev --port 8787 --ip 127.0.0.1 \
+            --persist-to "$RUNNER_TEMP/persist" > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          for attempt in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8787/v1/ci/files > /dev/null; then
+              echo "worker up after ${attempt}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "worker did not start" >&2
+          cat "$RUNNER_TEMP/wrangler.log" >&2
+          exit 1
+
+      - name: Test
+        run: npm test
+
+      # The offline run above skips chat-fork's live route block; this step spends
+      # one extra run to exercise it against the same local worker.
+      - name: Chat routes (live)
+        env:
+          LEASEBOX_URL: http://127.0.0.1:8787
+        run: node test/chat-fork.test.mjs

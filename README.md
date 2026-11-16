@@ -67,7 +67,7 @@ Status codes carry the semantics:
 | 409 `stale` | your `expectedEtag` is out of date — re-read and retry |
 | 423 `held-by-other` | your lease expired and was taken over |
 | 403 `no-lease` | nobody holds a lease on this path |
-| 413 `too-large` | content over 512 KB — git's answer is "no", and so is this |
+| 413 `too-large` | content over `maxFileBytes` (512 KB by default) — git's answer is "no", and so is this |
 | 400 | unsafe path (`..`, absolute, empty, or reserved `_chats/*`) — the path becomes an R2 key |
 
 
@@ -98,13 +98,15 @@ Counters reset at 00:00 UTC. Limits live in the `GUARDRAILS` var (JSON) so they 
 wrangler.jsonc → vars.GUARDRAILS
 ```
 
+`maxFileBytes` is the per-file limit the write path actually applies: a body over it is refused `413 too-large` before anything reaches R2.
+
 Over-cap behaviour:
 
 - writes → **429** with `{reason: "quota", limits: {...}}`, and no content stored
 - reads → **429** `read budget exhausted`; the client is expected to back off
 - the change log is **compacted** to `maxLogEntries`; a committer whose cursor fell out of the window gets `resync: true` and does a full snapshot instead of silently missing edits
 
-Read accounting is batched ten-to-one: the workspace DO charges the meter every tenth read, so enforcement costs ~10% overhead instead of doubling the request count.
+Read accounting is batched ten-to-one: the workspace DO charges the meter every tenth read, so enforcement costs ~10% overhead instead of doubling the request count. Reads are budgeted at the router boundary, so `/changes` is no longer the only metered route: `/files`, `/file`, `/content`, `/changes`, `/chats`, and `/chat` all spend the per-workspace burst budget and answer `429 read budget exhausted` when it runs out. `/v1/__usage` and `OPTIONS` stay exempt because they are the observability and preflight surfaces, and so do the live-socket views `presence` and `runner/status`.
 
 ### Client side — the committer
 
@@ -178,10 +180,8 @@ npx wrangler types          # regenerate worker-configuration.d.ts
 npx tsc --noEmit            # strict; no `any`, no unvalidated casts
 npx wrangler dev --port 8787 --ip 127.0.0.1
 
-npm test                    # runs the 6 core suites (97 checks)
-node test/chat-fork.test.mjs
-node test/runner.test.mjs
-node test/e2e.test.mjs      # 2-user Playwright + runner + wrangler dev
+npm test                    # every hermetic suite: 6 core (97 checks) + meter-invariants + chat-fork + runner
+node test/e2e.test.mjs      # 2-user Playwright + runner + wrangler dev (manual: needs Playwright)
 ```
 
 Each run uses a fresh workspace id, so the suites are hermetic and can be pointed at a live deployment without state bleed.
@@ -207,6 +207,10 @@ If `npx wrangler r2 bucket create leasebox-content` fails with `[code: 10042]`:
 
 To remove the deployment: `npx wrangler delete leasebox`.
 
+### CI
+
+`.github/workflows/ci.yml` runs on every push to `main` and on every pull request: `npm ci`, `npx tsc --noEmit`, a local `wrangler dev` on :8787, then `npm test` on Node 24, then one more `chat-fork` run with `LEASEBOX_URL` pointing at that worker so its live route block runs too. Any non-zero exit fails the job. It does not deploy, and it does not run `test/e2e.test.mjs` — that suite needs Playwright and a browser binary, which are not dependencies of this repo, so it stays manual.
+
 ## Evidence
 
 | Suite | Assertions | What it pins down |
@@ -217,11 +221,14 @@ To remove the deployment: `npx wrangler delete leasebox`.
 | `r2split.test.mjs` | 19 | bytes in R2, metadata in the DO, delete path |
 | `client-guardrails.test.mjs` | 5 | backoff, daily poll budget |
 | `guardrails.test.mjs` | 22 | every cap, resync, rollback on refusal |
-| `chat-fork.test.mjs` | 80 | shared chat R2 persistence, turn-lease `409`, fork lineage, quota rollback |
+| `meter-invariants.test.mjs` | 42 | overwrite delta accounting, read caps on every read route, optional `expectedEtag`, per-file limit |
+| `chat-fork.test.mjs` | 80 live / 73 + 1 skipped offline | shared chat R2 persistence, turn-lease `409`, fork lineage, quota rollback |
 | `runner.test.mjs` | 17 | outbound runner WS, `opencode` streaming, writeback, disconnect recovery |
 | `e2e.test.mjs` | 16 | 2-user Playwright (`alice` & `bob`), `@file` mentions, fork & continue, `--fork` |
 
-All suites pass against local `workerd` + local R2 emulation. `guardrails.test.mjs`, `runner.test.mjs`, and `e2e.test.mjs` each spawn an isolated `wrangler dev` instance with a temporary persist directory so runs remain hermetic.
+All suites pass against local `workerd` + local R2 emulation. `guardrails.test.mjs`, `meter-invariants.test.mjs`, `runner.test.mjs`, and `e2e.test.mjs` each spawn an isolated `wrangler dev` instance with a temporary persist directory so runs remain hermetic; `chat-fork.test.mjs` runs without a server unless you point it at one with `LEASEBOX_URL`.
+
+`chat-fork.test.mjs` runs without a server unless you point it at one with `LEASEBOX_URL`; with one, its live route block runs too (80 assertions instead of 73 + 1 skipped). `e2e.test.mjs` stays manual and needs a browser. `npm test` prints the real total for the hermetic suites it runs.
 
 Transcripts in `test/evidence-*.txt`. The load-bearing ones:
 
@@ -261,7 +268,7 @@ Fits on every dimension with room to spare. The split is what makes it comfortab
 
 ## Next
 
-1. Enable R2 in the dashboard, create the bucket, deploy the split build, and re-run all six suites live.
+1. Enable R2 in the dashboard, create the bucket, deploy the split build, and re-run every suite live.
 2. `holder` → a real identity (session, agent id, Tailscale node).
 3. Lease renewal instead of expiry-by-TTL for long sessions.
 4. Presigned PUT/GET for large media, so bytes never pass through the Worker or the DO.

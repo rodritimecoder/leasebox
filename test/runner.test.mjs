@@ -44,6 +44,46 @@ const freePort = () =>
     });
   });
 
+const children = new Set();
+const tempDirs = new Set();
+
+const killProcessGroup = (child) => {
+  if (!child || typeof child.pid !== "number") return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already dead
+    }
+  }
+};
+
+// The worker is spawned detached, so a group kill reaches `workerd` too. This
+// runs on `process.exit()` and on signals so a failure mid-suite cannot leave
+// a `wrangler dev` or a runner process behind.
+const cleanup = () => {
+  for (const child of children) killProcessGroup(child);
+  children.clear();
+  for (const dir of tempDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  }
+  tempDirs.clear();
+};
+
+process.on("exit", cleanup);
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+  process.on(signal, () => {
+    cleanup();
+    process.exit(code);
+  });
+}
+
 const spawnWorker = async (persistDir) => {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -70,6 +110,7 @@ const spawnWorker = async (persistDir) => {
   );
   child.stdout.on("data", (d) => logs.push(d.toString()));
   child.stderr.on("data", (d) => logs.push(d.toString()));
+  children.add(child);
 
   const deadline = Date.now() + 90_000;
   for (;;) {
@@ -84,27 +125,10 @@ const spawnWorker = async (persistDir) => {
       // starting up
     }
     if (Date.now() > deadline) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
+      killProcessGroup(child);
       throw new Error(`wrangler dev failed to start:\n${logs.join("")}`);
     }
     await sleep(400);
-  }
-};
-
-const killProcessGroup = (child) => {
-  if (!child || child.killed) return;
-  try {
-    process.kill(-child.pid, "SIGKILL");
-  } catch {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // already dead
-    }
   }
 };
 
@@ -247,8 +271,10 @@ const testReconnectBackoff = async (tmpRoot) => {
         MAX_RECONNECT_MS: "1200",
       },
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
     },
   );
+  children.add(runnerProc);
 
   try {
     const reconnected = await waitFor(() => (connectTimes.length >= 4 ? true : null), 8000, 50);
@@ -267,7 +293,8 @@ const testReconnectBackoff = async (tmpRoot) => {
       );
     }
   } finally {
-    runnerProc.kill("SIGTERM");
+    killProcessGroup(runnerProc);
+    children.delete(runnerProc);
     for (const sock of openSockets) sock.destroy();
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
@@ -276,6 +303,7 @@ const testReconnectBackoff = async (tmpRoot) => {
 
 const run = async () => {
   const tmpRoot = mkdtempSync(join(tmpdir(), "leasebox-runner-test-"));
+  tempDirs.add(tmpRoot);
   const persistDir = join(tmpRoot, "persist");
   const repoDir = join(tmpRoot, "repo");
   const binDir = join(tmpRoot, "bin");
@@ -364,10 +392,12 @@ const run = async () => {
           RECONNECT_MS: "200",
         },
         stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
       },
     );
     runnerProc.stdout.on("data", (d) => runnerLogs.push(d.toString()));
     runnerProc.stderr.on("data", (d) => runnerLogs.push(d.toString()));
+    children.add(runnerProc);
 
     const onlineStatus = await waitFor(async () => {
       const res = await api(base, "GET", "/runner/status");
@@ -494,13 +524,17 @@ const run = async () => {
         // ignore
       }
     }
-    if (runnerProc) runnerProc.kill("SIGTERM");
+    if (runnerProc) {
+      killProcessGroup(runnerProc);
+      children.delete(runnerProc);
+    }
     killProcessGroup(worker.child);
     if (failed > 0) {
       console.log("\nrunner logs:\n" + runnerLogs.join(""));
       console.log("\nworker logs:\n" + worker.logs.join(""));
     }
     rmSync(tmpRoot, { recursive: true, force: true });
+    tempDirs.delete(tmpRoot);
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

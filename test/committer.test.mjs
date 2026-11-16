@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ const exec = promisify(execFile);
 const BASE = process.env.LEASEBOX_URL ?? "http://127.0.0.1:8787";
 const WS = `git-${Date.now().toString(36)}`;
 const REPO = mkdtempSync(join(tmpdir(), "leasebox-repo-"));
+process.on("exit", () => rmSync(REPO, { recursive: true, force: true }));
 
 let passed = 0;
 let failed = 0;

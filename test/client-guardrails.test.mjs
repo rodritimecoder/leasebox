@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,8 +21,14 @@ const check = (name, condition, detail) => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const TEMP_DIRS = [];
+process.on("exit", () => {
+  for (const dir of TEMP_DIRS) rmSync(dir, { recursive: true, force: true });
+});
+
 const makeRepo = () => {
   const repo = mkdtempSync(join(tmpdir(), "leasebox-cg-"));
+  TEMP_DIRS.push(repo);
   writeFileSync(join(repo, "README.md"), "# repo\n");
   return repo;
 };
