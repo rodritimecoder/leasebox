@@ -149,11 +149,12 @@ export class Meter extends DurableObject<Env> {
     const limits = this.limits();
     const state = await this.state();
     const totals = state.workspaces[workspace] ?? { bytes: 0, files: 0, reads: 0 };
-    const nextBytes = totals.bytes + bytes;
+    const nextR2Bytes = Math.max(0, state.r2Bytes + bytes);
+    const nextBytes = Math.max(0, totals.bytes + bytes);
     const nextFiles = totals.files + fileDelta;
 
-    if (state.r2Bytes + bytes > limits.maxR2Bytes) {
-      return { ok: false, reason: "quota", limit: "maxR2Bytes", used: state.r2Bytes + bytes, cap: limits.maxR2Bytes };
+    if (nextR2Bytes > limits.maxR2Bytes) {
+      return { ok: false, reason: "quota", limit: "maxR2Bytes", used: nextR2Bytes, cap: limits.maxR2Bytes };
     }
     if (nextBytes > limits.maxWorkspaceBytes) {
       return { ok: false, reason: "quota", limit: "maxWorkspaceBytes", used: nextBytes, cap: limits.maxWorkspaceBytes };
@@ -166,23 +167,23 @@ export class Meter extends DurableObject<Env> {
     }
 
     state.writes += 1;
-    state.bytesWritten += bytes;
-    state.r2Bytes += bytes;
-    state.r2Files += fileDelta;
+    state.bytesWritten = Math.max(0, state.bytesWritten + bytes);
+    state.r2Bytes = nextR2Bytes;
+    state.r2Files = Math.max(0, state.r2Files + fileDelta);
     state.workspaces[workspace] = { bytes: nextBytes, files: nextFiles, reads: totals.reads };
     await this.save(state);
     return { ok: true };
   }
 
-  async chargeDelete(workspace: string, bytes: number): Promise<ChargeResult> {
+  async chargeDelete(workspace: string, bytes: number, files = 1): Promise<ChargeResult> {
     const state = await this.state();
     const totals = state.workspaces[workspace] ?? { bytes: 0, files: 0, reads: 0 };
     state.deletes += 1;
     state.r2Bytes = Math.max(0, state.r2Bytes - bytes);
-    state.r2Files = Math.max(0, state.r2Files - 1);
+    state.r2Files = Math.max(0, state.r2Files - files);
     state.workspaces[workspace] = {
       bytes: Math.max(0, totals.bytes - bytes),
-      files: Math.max(0, totals.files - 1),
+      files: Math.max(0, totals.files - files),
       reads: totals.reads,
     };
     await this.save(state);

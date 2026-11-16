@@ -1,0 +1,42 @@
+leasebox — metering invariants, local evidence
+run: 2026-11-16, node v26.10.0, local workerd via `npx wrangler dev`
+
+## overwrite delta accounting  (workspace-scoped; the account DO carries residue)
+
+before this change, five writes of a 10,000-byte file:
+  workspace.bytes  50,000
+  R2 object size   10,000
+
+after:
+  A  overwrite 5x10kB        -> workspace.bytes=10000  files=1
+  B  shrink 10kB->1kB        -> workspace.bytes=1000
+  B2 empty file              -> workspace.bytes=0            (clamped, never negative)
+  C  PUT, expectedEtag key omitted -> 200                    (was 400 "must be a string or null")
+  D  700 kB body             -> 413 too-large                (refused before JSON.parse)
+  E  parallel PUTs, same holder+etag -> 200/409, versions=2, log v1>v2
+     (authority unchanged: one write wins, the other is refused stale)
+
+## read budget on every read route  (maxReadsPerMinute=2, maxDailyReads=5)
+
+  /files    200 200 429 429
+  /file     200 200 429 429
+  /content  200 200 429 429
+  /changes  200 200 429 429
+  /__usage  200 200 200 200 200 200     (observability surface, exempt)
+
+before this change only /changes was metered: 20x GET /files returned 20x 200.
+
+## suites  (`npm test`, 9 suites, with a worker on :8787)
+
+  25 lease
+  17 committer
+   9 presence
+  19 r2split
+   5 client-guardrails
+  22 guardrails
+  42 meter-invariants
+  73 chat-fork (+1 skipped: live routes need LEASEBOX_URL)
+  17 runner
+  exit 0
+
+  chat-fork with LEASEBOX_URL=http://127.0.0.1:8787: 80 passed, 0 failed, 0 skipped

@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -16,10 +16,50 @@ const CAPS = {
   maxDailyMessages: 4,
   maxLogEntries: 3,
   maxFileBytes: 500,
-  maxReadsPerMinute: 3,
+  maxReadsPerMinute: 12,
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const children = new Set();
+const tempDirs = new Set();
+
+const killGroup = (child) => {
+  if (!child || typeof child.pid !== "number") return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+};
+
+// Every spawned `wrangler dev` is a detached process-group leader, so the
+// group kill takes `workerd` with it. This sweep runs on normal exit and on a
+// signal, so neither `process.exit()` nor Ctrl-C can leave a server behind.
+const cleanup = () => {
+  for (const child of children) killGroup(child);
+  children.clear();
+  for (const dir of tempDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  }
+  tempDirs.clear();
+};
+
+process.on("exit", cleanup);
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+  process.on(signal, () => {
+    cleanup();
+    process.exit(code);
+  });
+}
 
 const freePort = async () => {
   const net = await import("node:net");
@@ -38,6 +78,7 @@ const spawnServer = async () => {
   const port = process.env.GUARDRAIL_PORT ? Number(process.env.GUARDRAIL_PORT) : await freePort();
   const base = `http://127.0.0.1:${port}`;
   const persist = mkdtempSync(join(tmpdir(), "leasebox-gr-state-"));
+  tempDirs.add(persist);
   const child = spawn(
     "npx",
     [
@@ -58,6 +99,7 @@ const spawnServer = async () => {
       detached: true,
     },
   );
+  children.add(child);
   const deadline = Date.now() + 90_000;
   for (;;) {
     try {
@@ -69,11 +111,7 @@ const spawnServer = async () => {
       // not up yet
     }
     if (Date.now() > deadline) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
+      killGroup(child);
       throw new Error("guardrail server did not start");
     }
     await sleep(500);
@@ -123,14 +161,9 @@ const run = async () => {
   try {
     await scenario();
   } finally {
-    if (server !== null) {
-      try {
-        process.kill(-server.child.pid, "SIGKILL");
-      } catch {
-        server.child.kill("SIGKILL");
-      }
-    }
+    if (server !== null) killGroup(server.child);
   }
+  return failed === 0 ? 0 : 1;
 };
 
 const scenario = async () => {
@@ -180,16 +213,20 @@ const scenario = async () => {
   check("the workspace byte counter is tracked", usage.workspace.bytes > 0, usage.workspace);
 
   const w3 = `${WS_ROOT}-w3`;
+  // Every read route now spends the same per-workspace burst budget, so the
+  // probe derives its length from the cap the server reports instead of
+  // hardcoding it: one read over the cap must be the one that is refused.
+  const readCap = limits.maxReadsPerMinute;
   const reads = [];
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < readCap + 1; i += 1) {
     reads.push(await call("GET", `${w3}/changes?since=0`));
   }
   check("the read budget allows the first reads", reads[0].status === 200, reads[0]);
-  check("the read budget refuses the excess read", reads[3].status === 429, reads[3]);
+  check("the read budget refuses the excess read", reads[readCap].status === 429, reads[readCap]);
   check(
     "the read refusal explains itself",
-    reads[3].body.error === "read budget exhausted",
-    reads[3].body,
+    reads[readCap].body.error === "read budget exhausted",
+    reads[readCap].body,
   );
 
   const refused = await write(w2, "blocked.md", "agent-b", null, "never stored\n");
@@ -201,6 +238,7 @@ const scenario = async () => {
   );
 
   const repo = mkdtempSync(join(tmpdir(), "leasebox-gr-"));
+  tempDirs.add(repo);
   await exec("git", ["init", "-q"], { cwd: repo });
   await exec("git", ["config", "user.email", "gr@test"], { cwd: repo });
   await exec("git", ["config", "user.name", "gr"], { cwd: repo });
@@ -253,10 +291,11 @@ const scenario = async () => {
   socket.close();
 
   console.log(`\n${passed} passed, ${failed} failed`);
-  process.exit(failed === 0 ? 0 : 1);
 };
 
-run().catch((err) => {
-  console.error("harness error", err);
-  process.exit(2);
-});
+run()
+  .then((code) => process.exit(code))
+  .catch((err) => {
+    console.error("harness error", err);
+    process.exit(2);
+  });

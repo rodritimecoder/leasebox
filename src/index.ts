@@ -104,7 +104,7 @@ const LEASE_MAX_MS = 300_000;
 const LEASE_KEY_PREFIX = "f:";
 const LOG_KEY_PREFIX = "log:";
 const HEAD_KEY = "head";
-const MAX_CONTENT_BYTES = 512_000;
+const MAX_BODY_BYTES = 600_000;
 const MAX_CHANGE_PAGE = 200;
 const READ_BATCH = 10;
 
@@ -132,12 +132,14 @@ const stillHeld = (rec: FileRecord | undefined, now: number): boolean =>
 
 const blobKey = (workspace: string, path: string): string => `${workspace}/${path}`;
 
-const safePath = (path: string): string => {
-  if (path.length === 0 || path.startsWith("/") || path.includes("..")) {
-    throw new Error(`unsafe path: ${path}`);
-  }
-  return path;
-};
+const tooLargeRefusal = (): WriteRefused => ({
+  ok: false,
+  reason: "too-large",
+  holder: null,
+  expiresAt: null,
+  currentEtag: null,
+  currentVersion: 0,
+});
 
 export class Workspace extends DurableObject<Env> {
   private readsThisMinute = 0;
@@ -253,15 +255,9 @@ export class Workspace extends DurableObject<Env> {
     expectedEtag: string | null,
     content: string,
   ): Promise<WriteResult> {
-    if (new TextEncoder().encode(content).byteLength > MAX_CONTENT_BYTES) {
-      return {
-        ok: false,
-        reason: "too-large",
-        holder: null,
-        expiresAt: null,
-        currentEtag: null,
-        currentVersion: 0,
-      };
+    const size = new TextEncoder().encode(content).byteLength;
+    if (size > this.limits().maxFileBytes) {
+      return tooLargeRefusal();
     }
     const now = Date.now();
     const rec = await this.state.storage.get<FileRecord>(keyFor(path));
@@ -290,13 +286,13 @@ export class Workspace extends DurableObject<Env> {
 
     const etag = await digest(content);
     const version = currentVersion + 1;
-    const size = new TextEncoder().encode(content).byteLength;
     const head = (await this.state.storage.get<number>(HEAD_KEY)) ?? 0;
     const seq = head + 1;
     const workspace = this.workspace();
 
     const fileDelta = currentVersion === 0 ? 1 : 0;
-    const charged = await this.chargeWrite(size, fileDelta);
+    const byteDelta = size - (rec?.size ?? 0);
+    const charged = await this.chargeWrite(byteDelta, fileDelta);
     if (charged !== null) {
       return charged;
     }
@@ -307,7 +303,7 @@ export class Workspace extends DurableObject<Env> {
         customMetadata: { etag, version: String(version) },
       });
     } catch (error) {
-      await this.env.METER.getByName("account").chargeDelete(workspace, size);
+      await this.env.METER.getByName("account").chargeDelete(workspace, byteDelta, fileDelta);
       throw error;
     }
 
@@ -398,27 +394,6 @@ export class Workspace extends DurableObject<Env> {
   }
 
   async changes(since: number, limit: number): Promise<ChangePage> {
-    const limits = this.limits();
-    if (!this.takeReadToken()) {
-      return {
-        entries: [],
-        head: (await this.state.storage.get<number>(HEAD_KEY)) ?? 0,
-        hasMore: false,
-        resync: false,
-        oldestRetained: (await this.state.storage.get<number>("oldest")) ?? 1,
-        readBudgetExhausted: true,
-      };
-    }
-    if (!(await this.chargeReads())) {
-      return {
-        entries: [],
-        head: (await this.state.storage.get<number>(HEAD_KEY)) ?? 0,
-        hasMore: false,
-        resync: false,
-        oldestRetained: (await this.state.storage.get<number>("oldest")) ?? 1,
-        readBudgetExhausted: true,
-      };
-    }
     const head = (await this.state.storage.get<number>(HEAD_KEY)) ?? 0;
     const oldest = (await this.state.storage.get<number>("oldest")) ?? 1;
     const capped = Math.min(Math.max(limit, 1), MAX_CHANGE_PAGE);
@@ -437,6 +412,11 @@ export class Workspace extends DurableObject<Env> {
       oldestRetained: oldest,
       readBudgetExhausted: false,
     };
+  }
+
+  async gateRead(): Promise<boolean> {
+    if (!this.takeReadToken()) return false;
+    return this.chargeReads();
   }
 
   private takeReadToken(): boolean {
@@ -653,16 +633,20 @@ export class Workspace extends DurableObject<Env> {
     const sockets = this.presenceSockets().filter((ws) => ws !== exclude);
     if (sockets.length === 0) return;
     const payload = JSON.stringify(message);
-    void this.env.METER.getByName("account").chargeMessages(sockets.length).then((charge) => {
-      if (!charge.ok) return;
-      for (const ws of sockets) {
-        try {
-          ws.send(payload);
-        } catch {
-          // socket already closed
-        }
-      }
-    });
+    this.state.waitUntil(
+      this.env.METER.getByName("account")
+        .chargeMessages(sockets.length)
+        .then((charge) => {
+          if (!charge.ok) return;
+          for (const ws of sockets) {
+            try {
+              ws.send(payload);
+            } catch {
+              // socket already closed
+            }
+          }
+        }),
+    );
   }
 
   private broadcast(exclude?: WebSocket): void {
@@ -700,6 +684,9 @@ const qnum = (params: URLSearchParams, key: string, fallback: number): number =>
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
+// Every workspace GET is charged a read token unless it is a live socket view.
+const UNMETERED_GET_ACTIONS = new Set(["presence", "runner/status"]);
+
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
@@ -714,13 +701,23 @@ const json = (payload: unknown, status = 200): Response =>
 
 const bad = (error: string, status = 400): Response => json({ error }, status);
 
-const readBody = async (request: Request): Promise<Body | null> => {
+type BodyRead = { ok: true; body: Body } | { ok: false; response: Response };
+
+const readBody = async (request: Request): Promise<BodyRead> => {
+  const declared = request.headers.get("content-length");
+  if (declared !== null) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
+      return { ok: false, response: json(tooLargeRefusal(), 413) };
+    }
+  }
   try {
     const parsed: unknown = await request.json();
-    return isBody(parsed) ? parsed : null;
+    if (isBody(parsed)) return { ok: true, body: parsed };
   } catch {
-    return null;
+    // fall through to the refusal below
   }
+  return { ok: false, response: bad("json body required") };
 };
 
 export { Meter } from "./meter";
@@ -805,6 +802,12 @@ export default {
       return stub.fetch(request);
     }
 
+    if (request.method === "GET" && !UNMETERED_GET_ACTIONS.has(action)) {
+      if (!(await stub.gateRead())) {
+        return json({ error: "read budget exhausted", limits: parseLimits(env.GUARDRAILS) }, 429);
+      }
+    }
+
     if (action === "runner/status" && request.method === "GET") {
       return json(await stub.runnerStatus());
     }
@@ -818,8 +821,9 @@ export default {
     }
 
     if (action === "runner/test-job" && request.method === "POST") {
-      const body = await readBody(request);
-      if (body === null) return bad("json body required");
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const body = incoming.body;
       const chatId = str(body, "chatId");
       const prompt = str(body, "prompt");
       if (chatId === null || prompt === null) return bad("chatId and prompt required");
@@ -867,16 +871,13 @@ export default {
     if (action === "changes" && request.method === "GET") {
       const since = qnum(url.searchParams, "since", 0);
       const limit = qnum(url.searchParams, "limit", 100);
-      const page = await stub.changes(since, limit);
-      if (page.readBudgetExhausted) {
-        return json({ error: "read budget exhausted", limits: parseLimits(env.GUARDRAILS) }, 429);
-      }
-      return json(page);
+      return json(await stub.changes(since, limit));
     }
 
     if (action === "lease" && request.method === "POST") {
-      const body = await readBody(request);
-      if (body === null) return bad("json body required");
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const body = incoming.body;
       const path = str(body, "path");
       const holder = str(body, "holder");
       if (path === null || holder === null) return bad("path and holder required");
@@ -886,8 +887,9 @@ export default {
     }
 
     if (action === "lease" && request.method === "DELETE") {
-      const body = await readBody(request);
-      if (body === null) return bad("json body required");
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const body = incoming.body;
       const path = str(body, "path");
       const holder = str(body, "holder");
       if (path === null || holder === null) return bad("path and holder required");
@@ -896,8 +898,9 @@ export default {
     }
 
     if (action === "file" && request.method === "PUT") {
-      const body = await readBody(request);
-      if (body === null) return bad("json body required");
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const body = incoming.body;
       const path = str(body, "path");
       const holder = str(body, "holder");
       const content = body["content"];
@@ -906,10 +909,11 @@ export default {
       }
       if (!pathOk(path)) return bad("unsafe path");
       const raw = body["expectedEtag"];
-      if (raw !== null && typeof raw !== "string") {
+      if (raw !== undefined && raw !== null && typeof raw !== "string") {
         return bad("expectedEtag must be a string or null");
       }
-      const result = await stub.write(path, holder, raw, content);
+      const expectedEtag = typeof raw === "string" ? raw : null;
+      const result = await stub.write(path, holder, expectedEtag, content);
       if (result.ok) return json(result);
       if (result.reason === "too-large") return json(result, 413);
       if (result.reason === "quota") {
@@ -920,8 +924,9 @@ export default {
     }
 
     if (action === "file" && request.method === "DELETE") {
-      const body = await readBody(request);
-      if (body === null) return bad("json body required");
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const body = incoming.body;
       const path = str(body, "path");
       const holder = str(body, "holder");
       if (path === null || holder === null) return bad("path and holder required");
