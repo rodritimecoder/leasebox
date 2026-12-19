@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>leasebox presence</title>
+<style>
+/*__INLINE_CSS__*/
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar__left">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true"></span>
+        <span class="brand__name">leasebox</span>
+      </div>
+      <div class="ws-picker">
+        <span class="ws-slash" aria-hidden="true">/</span>
+        <input id="wsInput" class="ws-input" aria-label="Workspace name" spellcheck="false" placeholder="workspace">
+        <button type="button" id="wsGoBtn" class="ws-go" title="Open workspace">Open</button>
+      </div>
+    </div>
+
+    <nav class="mode-tabs" role="tablist" aria-label="Workspace mode">
+      <button type="button" id="tabChat" class="tab tab--active" role="tab" aria-selected="true">Chat</button>
+      <button type="button" id="tabEditor" class="tab" role="tab" aria-selected="false">Files</button>
+      <button type="button" id="tabDashboard" class="tab" role="tab" aria-selected="false">Dashboard</button>
+      <button type="button" id="tabShare" class="tab" role="tab" aria-selected="false">Share</button>
+    </nav>
+
+    <div class="topbar__right">
+      <span id="runnerPill" class="pill pill--offline" title="Local OpenCode runner status">
+        <span class="pill__dot"></span>
+        <span id="runnerText">runner off</span>
+      </span>
+      <label class="btn btn--ghost btn--sm file-btn" title="Import .zip folder into this workspace">
+        Import .zip
+        <input id="zipImportInput" type="file" accept=".zip,application/zip" hidden>
+      </label>
+      <button type="button" id="zipExportBtn" class="btn btn--ghost btn--sm" title="Download workspace as .zip">Export .zip</button>
+      <button type="button" id="userBadgeBtn" class="user-chip" title="Display name">
+        <span id="userAvatar" class="avatar avatar--sm">Y</span>
+        <span id="userNameLabel">you</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <section class="side-section side-section--chats">
+        <div class="side-head">
+          <span class="side-title">Chats <span id="chatRailCount" class="side-count">0</span></span>
+          <button type="button" id="newChatBtn" class="icon-btn" title="New chat" aria-label="New chat">+</button>
+        </div>
+        <div id="chatList" class="chat-list"></div>
+      </section>
+
+      <section class="side-section side-section--files">
+        <div class="side-head">
+          <span class="side-title">Files <span id="fileCount" class="side-count">0</span></span>
+          <button type="button" id="newFileBtn" class="icon-btn" title="New file" aria-label="New file">+</button>
+        </div>
+        <div id="newFileBar" class="inline-form is-hidden">
+          <input id="newFilePath" class="inp inp--sm" placeholder="notes/plan.md" spellcheck="false" aria-label="New file path">
+          <button type="button" id="newFileCreateBtn" class="btn btn--primary btn--sm">Add</button>
+        </div>
+        <div id="fileTree" class="file-tree"></div>
+      </section>
+
+      <section class="side-section side-section--roster">
+        <div class="side-head">
+          <span class="side-title">Online <span id="rosterCount" class="side-count">0</span></span>
+          <span id="status" class="status-dot" role="status">ready</span>
+        </div>
+        <div id="roster" class="roster"></div>
+      </section>
+    </aside>
+
+    <main class="stage">
+      <section id="chatView" class="pane" aria-label="Workspace chat">
+        <div class="pane-bar">
+          <div class="pane-bar__info">
+            <h1 id="activeChatTitle" class="pane-title">New Chat</h1>
+            <span id="activeChatAuthor" class="chip is-hidden"></span>
+            <span id="activeChatFork" class="chip chip--amber is-hidden"></span>
+            <span id="activeChatStatus" class="chip chip--mint is-hidden"></span>
+          </div>
+          <div class="pane-bar__actions">
+            <button type="button" id="forkChatBtn" class="btn btn--ghost btn--sm is-hidden">Fork &amp; Continue</button>
+          </div>
+        </div>
+
+        <div id="chatNotice" class="notice is-hidden"></div>
+        <div id="chatMessages" class="chat-scroll"></div>
+
+        <div class="composer-wrap">
+          <div id="atMenu" class="popup-menu is-hidden" role="listbox" aria-label="File autocomplete"></div>
+          <div id="slashMenu" class="popup-menu is-hidden" role="listbox" aria-label="Slash commands"></div>
+          <div id="attachedPills" class="pills is-hidden"></div>
+          <div class="composer">
+            <textarea id="chatInput" class="composer__input" rows="2" placeholder="Ask anything…  (@ files, / commands)" aria-label="Chat prompt"></textarea>
+            <div class="composer__foot">
+              <div class="composer__opts">
+                <input id="chatAgent" class="composer__meta-input" placeholder="agent" aria-label="agent">
+                <input id="chatModel" class="composer__meta-input" placeholder="model" aria-label="model">
+              </div>
+              <div class="composer__send">
+                <span class="hint">↵ send</span>
+                <button type="button" id="sendTurnBtn" class="btn-send" aria-label="Send">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 13V3M8 3L3.5 7.5M8 3L12.5 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="editorView" class="pane is-hidden" aria-label="File preview and editor">
+        <div class="pane-bar">
+          <div class="pane-bar__info">
+            <span id="currentPath" class="mono-pill">no file selected</span>
+            <span id="fileLeaseBadge" class="chip chip--amber is-hidden"></span>
+            <span id="meta" class="meta-text"></span>
+          </div>
+          <div class="pane-bar__actions">
+            <div class="segmented">
+              <button type="button" id="subPreview" class="seg seg--active">Preview</button>
+              <button type="button" id="subEdit" class="seg">Edit</button>
+            </div>
+            <button type="button" id="save" class="btn btn--primary btn--sm">Save</button>
+            <button type="button" id="delete" class="btn btn--danger btn--sm">Delete</button>
+          </div>
+        </div>
+
+        <div id="deleteConfirm" class="notice notice--danger is-hidden">
+          <span id="deleteConfirmLabel">Delete current file?</span>
+          <div class="row">
+            <button type="button" id="deleteYes" class="btn btn--danger btn--sm">Confirm Delete</button>
+            <button type="button" id="deleteNo" class="btn btn--ghost btn--sm">Cancel</button>
+          </div>
+        </div>
+
+        <div class="editor-stage">
+          <div id="previewMd" class="markdown-view"></div>
+          <iframe id="previewHtml" class="html-frame is-hidden" sandbox="" title="HTML preview"></iframe>
+          <textarea id="editor" class="code-editor is-hidden" spellcheck="false" aria-label="File editor"></textarea>
+        </div>
+      </section>
+
+      <section id="dashboardView" class="pane is-hidden" aria-label="Workspace dashboard">
+        <div class="pane-bar">
+          <div class="pane-bar__info">
+            <h1 class="pane-title">Folder Dashboard</h1>
+            <span id="dashboardPathBadge" class="mono-pill">none detected</span>
+          </div>
+          <div class="pane-bar__actions">
+            <button type="button" id="dashboardReloadBtn" class="btn btn--ghost btn--sm">Reload</button>
+          </div>
+        </div>
+        <div id="dashboardEmpty" class="empty-state">
+          <h2>No HTML dashboard in this workspace yet</h2>
+          <p>Add an <code>index.html</code> or <code>dashboard.html</code> at the root of your folder to turn this workspace into a live sandboxed app.</p>
+        </div>
+        <iframe id="dashboardFrame" class="html-frame is-hidden" sandbox="" title="Workspace dashboard"></iframe>
+      </section>
+
+      <section id="shareView" class="pane is-hidden" aria-label="Share and templates">
+        <div class="pane-bar">
+          <div class="pane-bar__info">
+            <h1 class="pane-title">Share, Roles &amp; Templates</h1>
+          </div>
+        </div>
+
+        <div class="share-grid">
+          <div class="card">
+            <h2>Clone as Workbench</h2>
+            <p class="muted">Snapshot every file in this workspace into a fresh, isolated workbench via normal lease + Meter writes.</p>
+            <div class="row">
+              <input id="cloneTargetInput" class="inp" placeholder="my-workbench-copy" spellcheck="false" aria-label="Target workspace name">
+              <button type="button" id="cloneBtn" class="btn btn--primary">Clone</button>
+            </div>
+            <div id="cloneResult" class="result-box is-hidden"></div>
+          </div>
+
+          <div class="card">
+            <h2>Template Archive (.zip)</h2>
+            <p class="muted">Upload a local ICM folder zip directly into this workspace, or export everything back out as a portable archive.</p>
+            <div class="row">
+              <label class="btn btn--primary file-btn">
+                Upload .zip
+                <input id="shareZipImport" type="file" accept=".zip,application/zip" hidden>
+              </label>
+              <button type="button" id="shareZipExport" class="btn btn--ghost">Download .zip</button>
+            </div>
+            <div id="zipResult" class="result-box is-hidden"></div>
+          </div>
+
+          <div class="card card--wide">
+            <h2>Invite Member</h2>
+            <p class="muted">Generate a role-scoped invite token for this workspace. Viewers are read-only; admins can invite and revoke.</p>
+            <div class="row row--wrap">
+              <input id="inviteNameInput" class="inp" placeholder="Teammate name" aria-label="Teammate name">
+              <select id="inviteRoleSelect" class="inp inp--sm" aria-label="Role">
+                <option value="member">member</option>
+                <option value="builder">builder</option>
+                <option value="viewer">viewer</option>
+                <option value="admin">admin</option>
+              </select>
+              <select id="inviteTtlSelect" class="inp inp--sm" aria-label="Expiry">
+                <option value="86400000">1 day</option>
+                <option value="604800000" selected>7 days</option>
+                <option value="2592000000">30 days</option>
+                <option value="0">Never</option>
+              </select>
+              <button type="button" id="inviteCreateBtn" class="btn btn--primary">Create Invite</button>
+            </div>
+            <div id="inviteResult" class="result-box is-hidden"></div>
+
+            <div class="divider"></div>
+            <h3>Workspace Members</h3>
+            <div id="membersList" class="members-list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script>
+/*__INLINE_JS__*/
+</script>
+</body>
+</html>

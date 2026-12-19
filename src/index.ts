@@ -9,6 +9,19 @@ import {
 } from "./runner-hub";
 import { ChatStore, handleChatHttp } from "./chats";
 import { PRESENCE_PAGE } from "./ui";
+import { buildZip, parseZip, isSafeZipPath } from "./zip";
+import {
+  MEMBER_KEY_PREFIX,
+  detectWorkspaceContext,
+  generateInviteToken,
+  hashInviteToken,
+  isMemberRole,
+  toMemberView,
+  type MemberRecord,
+  type MemberRole,
+  type MemberView,
+  type WorkspaceContext,
+} from "./workspace-extras";
 
 export type LeaseGranted = {
   ok: true;
@@ -534,6 +547,95 @@ export class Workspace extends DurableObject<Env> {
     return this.hub.enqueueJob(job);
   }
 
+  async workspaceContext(): Promise<WorkspaceContext> {
+    const files = await this.list();
+    return detectWorkspaceContext(files.map((f) => f.path));
+  }
+
+  async listMembers(): Promise<MemberView[]> {
+    const map = await this.state.storage.list<MemberRecord>({ prefix: MEMBER_KEY_PREFIX });
+    const now = Date.now();
+    return [...map.values()]
+      .map((rec) => toMemberView(rec, now))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  async createInvite(
+    name: string,
+    role: MemberRole,
+    ttlMs: number | null,
+  ): Promise<{ member: MemberView; token: string }> {
+    const now = Date.now();
+    const id = crypto.randomUUID();
+    const token = generateInviteToken();
+    const tokenHash = await hashInviteToken(token);
+    const expiresAt = ttlMs !== null && ttlMs > 0 ? now + Math.min(ttlMs, 90 * 86_400_000) : null;
+    const record: MemberRecord = {
+      id,
+      name,
+      role,
+      tokenHash,
+      createdAt: now,
+      expiresAt,
+    };
+    await this.state.storage.put<MemberRecord>(`${MEMBER_KEY_PREFIX}${id}`, record);
+    return { member: toMemberView(record, now), token };
+  }
+
+  async revokeMember(id: string): Promise<{ ok: boolean }> {
+    const deleted = await this.state.storage.delete(`${MEMBER_KEY_PREFIX}${id}`);
+    return { ok: deleted };
+  }
+
+  async verifyMemberToken(token: string): Promise<MemberView | null> {
+    const tokenHash = await hashInviteToken(token);
+    const map = await this.state.storage.list<MemberRecord>({ prefix: MEMBER_KEY_PREFIX });
+    const now = Date.now();
+    for (const rec of map.values()) {
+      if (rec.tokenHash === tokenHash) {
+        if (rec.expiresAt !== null && rec.expiresAt <= now) return null;
+        return toMemberView(rec, now);
+      }
+    }
+    return null;
+  }
+
+  async exportFiles(): Promise<Array<{ path: string; content: string }>> {
+    const files = await this.list();
+    const out: Array<{ path: string; content: string }> = [];
+    for (const file of files) {
+      const view = await this.content(file.path);
+      if (view !== null) {
+        out.push({ path: view.path, content: view.content });
+      }
+    }
+    return out;
+  }
+
+  async importFiles(
+    items: Array<{ path: string; content: string }>,
+    holder: string,
+  ): Promise<{ ok: true; imported: number; paths: string[] } | { ok: false; error: string; status: number; path?: string }> {
+    const importedPaths: string[] = [];
+    for (const item of items) {
+      if (!isSafeZipPath(item.path)) {
+        return { ok: false, error: `unsafe path: ${item.path}`, status: 400, path: item.path };
+      }
+      const leased = await this.lease(item.path, holder, 30_000);
+      if (!leased.ok) {
+        return { ok: false, error: `path leased by ${leased.holder}: ${item.path}`, status: 409, path: item.path };
+      }
+      const written = await this.write(item.path, holder, leased.etag, item.content);
+      await this.release(item.path, holder);
+      if (!written.ok) {
+        const status = written.reason === "too-large" ? 413 : written.reason === "quota" ? 429 : 409;
+        return { ok: false, error: `${written.reason}: ${item.path}`, status, path: item.path };
+      }
+      importedPaths.push(item.path);
+    }
+    return { ok: true, imported: importedPaths.length, paths: importedPaths };
+  }
+
   async roster(): Promise<PresenceEntry[]> {
     return this.members();
   }
@@ -729,21 +831,28 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    if (env.LEASEBOX_TOKEN !== undefined && env.LEASEBOX_TOKEN.length > 0) {
-      const url0 = new URL(request.url);
-      if (url0.pathname.startsWith("/v1")) {
-        const auth = request.headers.get("authorization") ?? "";
-        const expected = `Bearer ${env.LEASEBOX_TOKEN}`;
-        const queryToken = url0.searchParams.get("token");
-        const ok = auth === expected || queryToken === env.LEASEBOX_TOKEN;
-        if (!ok) {
-          return json({ error: "unauthorized" }, 401);
-        }
-      }
-    }
-
+    let callerRole: MemberRole = "admin";
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter((p) => p.length > 0);
+    const ws = parts[0] === "v1" ? parts[1] : undefined;
+
+    if (env.LEASEBOX_TOKEN !== undefined && env.LEASEBOX_TOKEN.length > 0 && url.pathname.startsWith("/v1")) {
+      const auth = request.headers.get("authorization") ?? "";
+      const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+      const queryToken = url.searchParams.get("token") ?? "";
+      const presented = bearer.length > 0 ? bearer : queryToken;
+      if (presented === env.LEASEBOX_TOKEN) {
+        callerRole = "admin";
+      } else if (ws !== undefined && ws !== "__usage" && presented.startsWith("lbx_")) {
+        const member = await env.WORKSPACE.getByName(ws).verifyMemberToken(presented);
+        if (member === null) {
+          return json({ error: "unauthorized" }, 401);
+        }
+        callerRole = member.role;
+      } else {
+        return json({ error: "unauthorized" }, 401);
+      }
+    }
 
     if (parts.length === 0 && request.method === "GET") {
       return new Response(PRESENCE_PAGE, {
@@ -759,6 +868,13 @@ export default {
           "GET  /v1/:ws/files",
           "GET  /v1/:ws/file?path=",
           "GET  /v1/:ws/content?path=",
+          "GET  /v1/:ws/context",
+          "GET  /v1/:ws/export",
+          "POST /v1/:ws/import",
+          "POST /v1/:ws/clone   {target, holder?}",
+          "GET  /v1/:ws/members",
+          "POST /v1/:ws/invite  {name, role, ttlMs?}",
+          "DEL  /v1/:ws/member  {id}",
           "GET  /v1/:ws/changes?since=&limit=",
           "POST /v1/:ws/lease   {path, holder, ttlMs?}",
           "DEL  /v1/:ws/lease   {path, holder}",
@@ -773,7 +889,6 @@ export default {
       });
     }
 
-    const ws = parts[1];
     if (ws === undefined) return bad("workspace required");
 
     if (ws === "__usage" && request.method === "GET") {
@@ -812,11 +927,113 @@ export default {
       return json(await stub.runnerStatus());
     }
 
+    if (action === "context" && request.method === "GET") {
+      return json(await stub.workspaceContext());
+    }
+
+    if (action === "members" && request.method === "GET") {
+      return json({ members: await stub.listMembers() });
+    }
+
+    if (action === "invite" && request.method === "POST") {
+      if (callerRole !== "admin") return bad("admin role required", 403);
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const name = str(incoming.body, "name");
+      const rawRole = incoming.body["role"];
+      if (name === null || !isMemberRole(rawRole)) {
+        return bad("name and valid role (admin|builder|member|viewer) required");
+      }
+      const rawTtl = incoming.body["ttlMs"];
+      const ttlMs = typeof rawTtl === "number" && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : null;
+      return json(await stub.createInvite(name, rawRole, ttlMs), 201);
+    }
+
+    if (action === "member" && request.method === "DELETE") {
+      if (callerRole !== "admin") return bad("admin role required", 403);
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const id = str(incoming.body, "id");
+      if (id === null) return bad("id required");
+      const result = await stub.revokeMember(id);
+      return json(result, result.ok ? 200 : 404);
+    }
+
+    if (action === "export" && request.method === "GET") {
+      const files = await stub.exportFiles();
+      const encoder = new TextEncoder();
+      const zip = buildZip(files.map((f) => ({ path: f.path, data: encoder.encode(f.content) })));
+      const safeName = ws.replace(/[^a-zA-Z0-9._-]/g, "_");
+      return new Response(zip, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-disposition": `attachment; filename="${safeName}.zip"`,
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    if (action === "import" && request.method === "POST") {
+      if (callerRole === "viewer") return bad("viewer role cannot import files", 403);
+      const limits = parseLimits(env.GUARDRAILS);
+      const contentType = request.headers.get("content-type") ?? "";
+      let zipBytes: Uint8Array;
+      let holder = url.searchParams.get("holder") ?? "zip-import";
+      if (contentType.includes("multipart/form-data")) {
+        const form = await request.formData();
+        const file = form.get("file");
+        if (!(file instanceof File)) return bad("multipart form field 'file' required");
+        const h = form.get("holder");
+        if (typeof h === "string" && h.length > 0) holder = h;
+        zipBytes = new Uint8Array(await file.arrayBuffer());
+      } else {
+        zipBytes = new Uint8Array(await request.arrayBuffer());
+      }
+      if (zipBytes.byteLength > 20_000_000) {
+        return json({ error: "zip archive exceeds 20 MB upload cap" }, 413);
+      }
+      const parsed = await parseZip(zipBytes, limits.maxWorkspaceFiles, limits.maxFileBytes);
+      if (!parsed.ok) return bad(parsed.error, 400);
+      const decoder = new TextDecoder();
+      const items = parsed.entries.map((entry) => ({
+        path: entry.path,
+        content: decoder.decode(entry.data),
+      }));
+      const imported = await stub.importFiles(items, holder);
+      if (!imported.ok) {
+        return json({ error: imported.error, path: imported.path }, imported.status);
+      }
+      return json(imported, 201);
+    }
+
+    if (action === "clone" && request.method === "POST") {
+      if (callerRole === "viewer") return bad("viewer role cannot clone workspace", 403);
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const target = str(incoming.body, "target");
+      if (target === null || !/^[a-zA-Z0-9._-]+$/.test(target) || target === "__usage") {
+        return bad("valid target workspace name required");
+      }
+      if (target === ws) return bad("target workspace must differ from source");
+      const holder = str(incoming.body, "holder") ?? "template-clone";
+      const sourceFiles = await stub.exportFiles();
+      const targetStub = env.WORKSPACE.getByName(target);
+      const imported = await targetStub.importFiles(sourceFiles, holder);
+      if (!imported.ok) {
+        return json({ error: imported.error, path: imported.path }, imported.status);
+      }
+      return json({ ok: true, source: ws, target, cloned: imported.imported, paths: imported.paths }, 201);
+    }
+
     if (
       (action === "chats" && request.method === "GET") ||
       (action === "chat" && (request.method === "GET" || request.method === "POST")) ||
       (action === "chat/turn" && request.method === "POST")
     ) {
+      if (request.method === "POST" && callerRole === "viewer") {
+        return bad("viewer role cannot post to chats", 403);
+      }
       return stub.fetch(request);
     }
 
@@ -875,6 +1092,7 @@ export default {
     }
 
     if (action === "lease" && request.method === "POST") {
+      if (callerRole === "viewer") return bad("viewer role cannot acquire leases", 403);
       const incoming = await readBody(request);
       if (!incoming.ok) return incoming.response;
       const body = incoming.body;
@@ -898,6 +1116,7 @@ export default {
     }
 
     if (action === "file" && request.method === "PUT") {
+      if (callerRole === "viewer") return bad("viewer role cannot write files", 403);
       const incoming = await readBody(request);
       if (!incoming.ok) return incoming.response;
       const body = incoming.body;
@@ -924,6 +1143,7 @@ export default {
     }
 
     if (action === "file" && request.method === "DELETE") {
+      if (callerRole === "viewer") return bad("viewer role cannot delete files", 403);
       const incoming = await readBody(request);
       if (!incoming.ok) return incoming.response;
       const body = incoming.body;

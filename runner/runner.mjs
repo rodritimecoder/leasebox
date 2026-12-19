@@ -21,8 +21,11 @@ const config = {
   workspace: process.env.WORKSPACE ?? "default",
   token: process.env.LEASEBOX_TOKEN ?? "",
   repoPath: resolve(process.env.REPO_PATH ?? "."),
+  backend: (process.env.RUNNER_BACKEND ?? "opencode").toLowerCase() === "pi" ? "pi" : "opencode",
   opencodeBin: process.env.OPENCODE_BIN || "opencode",
   opencodeServer: process.env.OPENCODE_SERVER ?? "",
+  piBin: process.env.PI_BIN || "pi",
+  piArgs: (process.env.PI_EXTRA_ARGS ?? "").split(/\s+/).filter(Boolean),
   gitPush: process.env.GIT_PUSH === "1",
   baseReconnectMs: num("RECONNECT_MS", 1000),
   maxReconnectMs: num("MAX_RECONNECT_MS", 30000),
@@ -301,6 +304,37 @@ const buildOpencodeArgs = (job) => {
   return args;
 };
 
+const buildPiArgs = (job) => {
+  const args = ["--print", "--mode", "json", ...config.piArgs];
+  if (job.opencodeSessionId) {
+    args.push("--session", safeCliArg(job.opencodeSessionId, "sessionId"));
+  } else if (job.isForkFirstTurn && job.parentSessionId) {
+    args.push("--fork", safeCliArg(job.parentSessionId, "parentSessionId"));
+  }
+  if (job.model) {
+    args.push("--model", safeCliArg(job.model, "model"));
+  }
+  args.push("--");
+  if (Array.isArray(job.files)) {
+    for (const f of job.files) {
+      if (typeof f === "string" && f.length > 0) {
+        args.push(`@${safePath(f)}`);
+      }
+    }
+  }
+  args.push(job.prompt);
+  return args;
+};
+
+const extractPiTextContent = (content) => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block) => block && block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("");
+};
+
 let activeWs = null;
 const pendingOutbound = [];
 
@@ -318,8 +352,10 @@ const sendWs = (payload) => {
 
 const runOpencodeJob = (job) =>
   new Promise((resolveRun) => {
-    const args = buildOpencodeArgs(job);
-    const child = spawn(config.opencodeBin, args, {
+    const isPi = config.backend === "pi";
+    const bin = isPi ? config.piBin : config.opencodeBin;
+    const args = isPi ? buildPiArgs(job) : buildOpencodeArgs(job);
+    const child = spawn(bin, args, {
       cwd: config.repoPath,
       stdio: ["ignore", "pipe", "pipe"],
       env: process.env,
@@ -378,9 +414,47 @@ const runOpencodeJob = (job) =>
       }
       if (typeof ev !== "object" || ev === null) return;
 
-      const sid = ev.sessionID ?? ev.sessionId ?? ev.part?.sessionID ?? ev.part?.sessionId;
+      const sid = ev.type === "session" && typeof ev.id === "string"
+        ? ev.id
+        : (ev.sessionID ?? ev.sessionId ?? ev.part?.sessionID ?? ev.part?.sessionId);
       if (typeof sid === "string" && sid.length > 0) {
         opencodeSessionId = sid;
+      }
+
+      if (isPi) {
+        if (
+          ev.type === "message_update" &&
+          ev.assistantMessageEvent?.type === "text_delta" &&
+          typeof ev.assistantMessageEvent.delta === "string"
+        ) {
+          const delta = ev.assistantMessageEvent.delta;
+          if (delta.length > 0) {
+            fullText += delta;
+            pendingText += delta;
+          }
+        } else if (ev.type === "message_end" && ev.message?.role === "assistant" && fullText.length === 0) {
+          const finalText = extractPiTextContent(ev.message.content);
+          if (finalText.length > 0) {
+            fullText += finalText;
+            pendingText += finalText;
+          }
+        } else if (ev.type === "tool_execution_end" && typeof ev.toolName === "string") {
+          const toolEv = {
+            id: ev.toolCallId,
+            tool: ev.toolName,
+            status: ev.isError ? "error" : "completed",
+            title: ev.toolName,
+            output: extractPiTextContent(ev.result?.content),
+          };
+          allToolEvents.push(toolEv);
+          pendingTools.push(toolEv);
+        } else if (ev.type === "agent_settled" && ev.aborted) {
+          errorMsg = errorMsg ?? "pi agent run aborted";
+        } else if (ev.type === "error") {
+          errorMsg = ev.error?.message ?? ev.message ?? JSON.stringify(ev.error ?? ev);
+        }
+        scheduleChunk();
+        return;
       }
 
       let delta = "";
