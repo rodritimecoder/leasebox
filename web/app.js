@@ -294,10 +294,14 @@
     }
     for (const c of chats) {
       const cid = c.chatId || c.id;
+      const title = c.title || "Untitled chat";
+      const badge = (title.trim()[0] || c.author?.[0] || "C").toUpperCase();
+      const status = c.status || "idle";
+      const dotCls = status === "done" ? " chat-status-dot--done" : status === "error" ? " chat-status-dot--error" : status === "idle" ? " chat-status-dot--idle" : "";
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "chat-item" + (cid === activeChatId ? " chat-item--active" : "");
-      btn.innerHTML = `<span class="chat-item__title">${escapeHtml(c.title || "Untitled chat")}</span><span class="chat-item__meta">${escapeHtml(c.author || "team")} · ${c.status || "idle"}</span>`;
+      btn.innerHTML = `<span class="chat-badge" aria-hidden="true">${escapeHtml(badge)}</span><span class="chat-item__title">${escapeHtml(title)}</span><span class="chat-status-dot${dotCls}" aria-hidden="true"></span>`;
       btn.onclick = () => openChat(cid);
       box.appendChild(btn);
     }
