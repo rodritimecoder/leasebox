@@ -239,6 +239,21 @@
             <h3>Workspace Members</h3>
             <div id="membersList" class="members-list"></div>
           </div>
+
+          <div class="card card--wide">
+            <h2>Linked Workspaces (Read-Only)</h2>
+            <p class="muted">Mount another workspace one-way as read-only under <code>_linked/&lt;alias&gt;/</code>. Only admins can add or remove links.</p>
+            <div class="row row--wrap">
+              <input id="linkTargetInput" class="inp" placeholder="Target workspace name" spellcheck="false" aria-label="Target workspace name to link">
+              <input id="linkAliasInput" class="inp inp--sm" placeholder="Alias (optional)" spellcheck="false" aria-label="Link alias">
+              <button type="button" id="linkAddBtn" class="btn btn--primary">Link Workspace</button>
+            </div>
+            <div id="linkResult" class="result-box is-hidden"></div>
+
+            <div class="divider"></div>
+            <h3>Active Links</h3>
+            <div id="linksList" class="members-list"></div>
+          </div>
         </div>
       </section>
     </main>

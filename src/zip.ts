@@ -127,6 +127,7 @@ export const isSafeZipPath = (raw: string): boolean => {
     return false;
   }
   if (raw === "_chats" || raw.startsWith("_chats/")) return false;
+  if (raw === "_linked" || raw.startsWith("_linked/")) return false;
   return true;
 };
 

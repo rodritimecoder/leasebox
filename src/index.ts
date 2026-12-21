@@ -11,16 +11,20 @@ import { ChatStore, handleChatHttp } from "./chats";
 import { PRESENCE_PAGE } from "./ui";
 import { buildZip, parseZip, isSafeZipPath } from "./zip";
 import {
+  LINK_KEY_PREFIX,
   MEMBER_KEY_PREFIX,
   detectWorkspaceContext,
   generateInviteToken,
   hashInviteToken,
   isMemberRole,
+  isValidLinkAlias,
+  isValidWorkspaceName,
   toMemberView,
   type MemberRecord,
   type MemberRole,
   type MemberView,
   type WorkspaceContext,
+  type WorkspaceLink,
 } from "./workspace-extras";
 
 export type LeaseGranted = {
@@ -587,6 +591,49 @@ export class Workspace extends DurableObject<Env> {
     return { ok: deleted };
   }
 
+  async listLinks(): Promise<WorkspaceLink[]> {
+    const map = await this.state.storage.list<WorkspaceLink>({ prefix: LINK_KEY_PREFIX });
+    return [...map.values()].sort((a, b) => a.alias.localeCompare(b.alias));
+  }
+
+  async resolveLink(ref: string): Promise<WorkspaceLink | null> {
+    const links = await this.listLinks();
+    return links.find((l) => l.alias === ref) ?? links.find((l) => l.target === ref) ?? null;
+  }
+
+  async addLink(
+    target: string,
+    alias: string | null,
+  ): Promise<{ ok: true; link: WorkspaceLink } | { ok: false; error: string; status: number }> {
+    if (!isValidWorkspaceName(target)) {
+      return { ok: false, error: "invalid target workspace name", status: 400 };
+    }
+    if (target === this.workspace()) {
+      return { ok: false, error: "cannot link workspace to itself", status: 400 };
+    }
+    const resolvedAlias = alias ?? target;
+    if (!isValidLinkAlias(resolvedAlias)) {
+      return { ok: false, error: "invalid link alias", status: 400 };
+    }
+    const existing = await this.listLinks();
+    const collision = existing.find((l) => l.alias === resolvedAlias && l.target !== target);
+    if (collision !== undefined) {
+      return { ok: false, error: "link alias already in use", status: 409 };
+    }
+    const link: WorkspaceLink = {
+      target,
+      alias: resolvedAlias,
+      createdAt: Date.now(),
+    };
+    await this.state.storage.put<WorkspaceLink>(`${LINK_KEY_PREFIX}${target}`, link);
+    return { ok: true, link };
+  }
+
+  async removeLink(target: string): Promise<{ ok: boolean }> {
+    const deleted = await this.state.storage.delete(`${LINK_KEY_PREFIX}${target}`);
+    return { ok: deleted };
+  }
+
   async verifyMemberToken(token: string): Promise<MemberView | null> {
     const tokenHash = await hashInviteToken(token);
     const map = await this.state.storage.list<MemberRecord>({ prefix: MEMBER_KEY_PREFIX });
@@ -772,7 +819,9 @@ const pathOk = (path: string): boolean =>
   !path.startsWith("/") &&
   !path.includes("..") &&
   path !== "_chats" &&
-  !path.startsWith("_chats/");
+  !path.startsWith("_chats/") &&
+  path !== "_linked" &&
+  !path.startsWith("_linked/");
 
 const num = (body: Body, key: string, fallback: number): number => {
   const value = body[key];
@@ -875,6 +924,12 @@ export default {
           "GET  /v1/:ws/members",
           "POST /v1/:ws/invite  {name, role, ttlMs?}",
           "DEL  /v1/:ws/member  {id}",
+          "GET  /v1/:ws/links",
+          "POST /v1/:ws/link   {target, alias?}",
+          "DEL  /v1/:ws/link   {target}",
+          "GET  /v1/:ws/linked/:alias/files",
+          "GET  /v1/:ws/linked/:alias/file?path=",
+          "GET  /v1/:ws/linked/:alias/content?path=",
           "GET  /v1/:ws/changes?since=&limit=",
           "POST /v1/:ws/lease   {path, holder, ttlMs?}",
           "DEL  /v1/:ws/lease   {path, holder}",
@@ -957,6 +1012,75 @@ export default {
       if (id === null) return bad("id required");
       const result = await stub.revokeMember(id);
       return json(result, result.ok ? 200 : 404);
+    }
+
+    if (action === "links" && request.method === "GET") {
+      return json({ links: await stub.listLinks() });
+    }
+
+    if (action === "link" && request.method === "POST") {
+      if (callerRole !== "admin") return bad("admin role required", 403);
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const target = str(incoming.body, "target");
+      if (target === null) return bad("target required");
+      const rawAlias = incoming.body["alias"];
+      let alias: string | null = null;
+      if (rawAlias !== undefined && rawAlias !== null) {
+        if (typeof rawAlias !== "string" || rawAlias.length === 0) {
+          return bad("invalid link alias");
+        }
+        alias = rawAlias;
+      }
+      const result = await stub.addLink(target, alias);
+      if (!result.ok) return bad(result.error, result.status);
+      return json(result, 201);
+    }
+
+    if (action === "link" && request.method === "DELETE") {
+      if (callerRole !== "admin") return bad("admin role required", 403);
+      const incoming = await readBody(request);
+      if (!incoming.ok) return incoming.response;
+      const target = str(incoming.body, "target");
+      if (target === null) return bad("target required");
+      const result = await stub.removeLink(target);
+      return json(result, result.ok ? 200 : 404);
+    }
+
+    if (parts[2] === "linked") {
+      if (request.method !== "GET") {
+        return new Response(JSON.stringify({ error: "linked workspaces are read-only" }), {
+          status: 405,
+          headers: { "content-type": "application/json", allow: "GET", ...CORS_HEADERS },
+        });
+      }
+      if (parts.length < 5) return bad("no such route", 404);
+      let ref: string;
+      try {
+        ref = decodeURIComponent(parts[3] ?? "");
+      } catch {
+        return bad("invalid link reference", 400);
+      }
+      const linkedAction = parts.slice(4).join("/");
+      const link = await stub.resolveLink(ref);
+      if (link === null) return bad("linked workspace not found", 404);
+      const targetStub = env.WORKSPACE.getByName(link.target);
+      if (linkedAction === "files") {
+        return json(await targetStub.list());
+      }
+      if (linkedAction === "file") {
+        const path = url.searchParams.get("path");
+        if (path === null || !pathOk(path)) return bad("path required");
+        const record = await targetStub.read(path);
+        return record === null ? bad("not found", 404) : json(record);
+      }
+      if (linkedAction === "content") {
+        const path = url.searchParams.get("path");
+        if (path === null || !pathOk(path)) return bad("path required");
+        const content = await targetStub.content(path);
+        return content === null ? bad("not found", 404) : json(content);
+      }
+      return bad("no such route", 404);
     }
 
     if (action === "export" && request.method === "GET") {

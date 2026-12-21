@@ -33,6 +33,30 @@ export type WorkspaceContext = {
 
 const VALID_ROLES = new Set<MemberRole>(["admin", "builder", "member", "viewer"]);
 export const MEMBER_KEY_PREFIX = "mem:";
+export const LINK_KEY_PREFIX = "link:";
+export const LINKED_DIR = "_linked";
+
+export type WorkspaceLink = {
+  target: string;
+  alias: string;
+  createdAt: number;
+};
+
+const WORKSPACE_NAME_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const RESERVED_ALIASES = new Set([".", "..", "_chats", "_linked"]);
+
+export const isValidWorkspaceName = (value: string): boolean =>
+  WORKSPACE_NAME_RE.test(value) &&
+  value !== "." &&
+  value !== ".." &&
+  !value.includes("..") &&
+  !value.startsWith("__");
+
+export const isValidLinkAlias = (value: string): boolean =>
+  WORKSPACE_NAME_RE.test(value) &&
+  !value.includes("..") &&
+  !value.startsWith("__") &&
+  !RESERVED_ALIASES.has(value);
 
 export const isMemberRole = (value: unknown): value is MemberRole =>
   typeof value === "string" && VALID_ROLES.has(value as MemberRole);

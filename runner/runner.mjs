@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -20,6 +21,7 @@ const config = {
   workerUrl: (process.env.WORKER_URL ?? "http://127.0.0.1:8787").replace(/\/+$/, ""),
   workspace: process.env.WORKSPACE ?? "default",
   token: process.env.LEASEBOX_TOKEN ?? "",
+  runnerId: process.env.RUNNER_ID || `runner-${randomUUID().slice(0, 8)}`,
   repoPath: resolve(process.env.REPO_PATH ?? "."),
   backend: (process.env.RUNNER_BACKEND ?? "opencode").toLowerCase() === "pi" ? "pi" : "opencode",
   opencodeBin: process.env.OPENCODE_BIN || "opencode",
@@ -32,12 +34,36 @@ const config = {
   chunkThrottleMs: num("CHUNK_THROTTLE_MS", 400),
 };
 
-const IGNORED_DIRS = new Set([".git", "node_modules"]);
+const IGNORED_DIRS = new Set([".git", "node_modules", "_linked"]);
 const IGNORED_FILES = new Set([".leasebox-state.json", ".leasebox-runner-state.json"]);
+
+const isLinkedPath = (path) => path === "_linked" || path.startsWith("_linked/");
+
+const safeAlias = (alias) => {
+  if (
+    typeof alias !== "string" ||
+    !/^[a-zA-Z0-9._-]{1,64}$/.test(alias) ||
+    alias === "." ||
+    alias === ".." ||
+    alias.includes("..") ||
+    alias.startsWith("__") ||
+    alias === "_chats" ||
+    alias === "_linked"
+  ) {
+    throw new Error(`unsafe link alias: ${alias}`);
+  }
+  return alias;
+};
 
 const safePath = (path) => {
   if (typeof path !== "string" || path.length === 0) throw new Error("empty path");
-  if (path.startsWith("/") || path.includes("..") || path === "_chats" || path.startsWith("_chats/")) {
+  if (
+    path.startsWith("/") ||
+    path.includes("..") ||
+    path === "_chats" ||
+    path.startsWith("_chats/") ||
+    isLinkedPath(path)
+  ) {
     throw new Error(`unsafe path: ${path}`);
   }
   return path;
@@ -193,11 +219,152 @@ const pullLatest = async () => {
   }
 };
 
+const makeWritableTree = (dir) => {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      chmodSync(full, 0o755);
+      makeWritableTree(full);
+    } else if (entry.isFile()) {
+      chmodSync(full, 0o644);
+    }
+  }
+};
+
+const pruneStaleLinkedFiles = (dir, root, present) => {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      pruneStaleLinkedFiles(full, root, present);
+      if (readdirSync(full).length === 0) {
+        rmSync(full, { recursive: true, force: true });
+      }
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    const rel = relative(root, full).split(sep).join("/");
+    if (!present.has(rel)) {
+      chmodSync(full, 0o644);
+      rmSync(full, { force: true });
+    }
+  }
+};
+
+const syncLinkedWorkspaces = async () => {
+  const res = await workerFetch("/links");
+  if (res.status === 404) return;
+  if (res.status === 429) {
+    throw new Error("read budget exhausted while listing links");
+  }
+  if (!res.ok) {
+    throw new Error(`GET /links failed (${res.status})`);
+  }
+  const links = Array.isArray(res.body?.links) ? res.body.links : [];
+  const linkedRoot = join(config.repoPath, "_linked");
+  if (links.length === 0) {
+    if (existsSync(linkedRoot)) {
+      makeWritableTree(linkedRoot);
+      rmSync(linkedRoot, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  mkdirSync(linkedRoot, { recursive: true });
+  const activeAliases = new Set();
+
+  for (const link of links) {
+    const alias = safeAlias(link.alias ?? link.target);
+    activeAliases.add(alias);
+    const filesRes = await workerFetch(`/linked/${encodeURIComponent(alias)}/files`);
+    if (filesRes.status === 429) {
+      throw new Error(`read budget exhausted while listing linked workspace ${alias}`);
+    }
+    if (!filesRes.ok) {
+      throw new Error(`GET /linked/${alias}/files failed (${filesRes.status})`);
+    }
+    const files = Array.isArray(filesRes.body) ? filesRes.body : [];
+    const aliasDir = join(linkedRoot, alias);
+    mkdirSync(aliasDir, { recursive: true });
+    const present = new Set();
+
+    for (const file of files) {
+      const rel = safePath(file.path);
+      present.add(rel);
+      const target = join(aliasDir, rel);
+      if (existsSync(target) && file.etag) {
+        const localEtag = sha256Hex(readFileSync(target)).slice(0, 32);
+        if (localEtag === file.etag) {
+          chmodSync(target, 0o444);
+          continue;
+        }
+      }
+      const contentRes = await workerFetch(
+        `/linked/${encodeURIComponent(alias)}/content?path=${encodeURIComponent(rel)}`,
+      );
+      if (contentRes.status === 404) continue;
+      if (contentRes.status === 429) {
+        throw new Error(`read budget exhausted while reading linked file ${alias}/${rel}`);
+      }
+      if (!contentRes.ok) {
+        throw new Error(`GET /linked/${alias}/content?path=${rel} failed (${contentRes.status})`);
+      }
+      if (contentRes.body && typeof contentRes.body.content === "string") {
+        mkdirSync(dirname(target), { recursive: true });
+        if (existsSync(target)) {
+          chmodSync(target, 0o644);
+        }
+        writeFileSync(target, contentRes.body.content, "utf8");
+        chmodSync(target, 0o444);
+      }
+    }
+
+    pruneStaleLinkedFiles(aliasDir, aliasDir, present);
+  }
+
+  for (const entry of readdirSync(linkedRoot, { withFileTypes: true })) {
+    if (!activeAliases.has(entry.name)) {
+      const sub = join(linkedRoot, entry.name);
+      if (entry.isDirectory()) makeWritableTree(sub);
+      else if (entry.isFile()) chmodSync(sub, 0o644);
+      rmSync(sub, { recursive: true, force: true });
+    }
+  }
+};
+
+const acquireLease = async (relPath, holder) => {
+  const maxAttempts = 8;
+  let last = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const leaseRes = await workerFetch("/lease", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: relPath, holder, ttlMs: 30000 }),
+    });
+    last = leaseRes;
+    if (leaseRes.ok && leaseRes.body?.ok) return leaseRes;
+    if (
+      leaseRes.status === 409 &&
+      leaseRes.body?.reason === "held" &&
+      typeof leaseRes.body?.holder === "string" &&
+      leaseRes.body.holder.startsWith("runner:") &&
+      attempt < maxAttempts
+    ) {
+      await new Promise((r) => setTimeout(r, 60));
+      continue;
+    }
+    break;
+  }
+  return last;
+};
+
 const pushDiffs = async (chatId, before, after) => {
-  const holder = `runner:${chatId}`;
+  const holder = `runner:${config.runnerId}:${chatId}`;
 
   const toWrite = [];
   for (const [relPath, afterHash] of after.entries()) {
+    if (isLinkedPath(relPath)) continue;
     if (before.get(relPath) !== afterHash) {
       toWrite.push(relPath);
     }
@@ -205,20 +372,19 @@ const pushDiffs = async (chatId, before, after) => {
 
   const toDelete = [];
   for (const relPath of before.keys()) {
+    if (isLinkedPath(relPath)) continue;
     if (!after.has(relPath)) {
       toDelete.push(relPath);
     }
   }
 
   for (const relPath of toWrite) {
+    const beforeHash = before.get(relPath);
+    const expectedEtag = beforeHash !== undefined ? beforeHash.slice(0, 32) : null;
     const content = readFileSync(join(config.repoPath, relPath), "utf8");
-    const leaseRes = await workerFetch("/lease", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: relPath, holder, ttlMs: 30000 }),
-    });
-    if (!leaseRes.ok || !leaseRes.body?.ok) {
-      throw new Error(`lease failed for ${relPath}: ${JSON.stringify(leaseRes.body)}`);
+    const leaseRes = await acquireLease(relPath, holder);
+    if (!leaseRes?.ok || !leaseRes.body?.ok) {
+      throw new Error(`lease failed for ${relPath}: ${JSON.stringify(leaseRes?.body)}`);
     }
     try {
       const writeRes = await workerFetch("/file", {
@@ -227,12 +393,14 @@ const pushDiffs = async (chatId, before, after) => {
         body: JSON.stringify({
           path: relPath,
           holder,
-          expectedEtag: leaseRes.body.etag ?? null,
+          expectedEtag,
           content,
         }),
       });
       if (!writeRes.ok || !writeRes.body?.ok) {
-        throw new Error(`write failed for ${relPath}: ${JSON.stringify(writeRes.body)}`);
+        throw new Error(
+          `write failed (${writeRes.status} ${writeRes.body?.reason ?? "error"}) for ${relPath}: ${JSON.stringify(writeRes.body)}`,
+        );
       }
     } finally {
       await workerFetch("/lease", {
@@ -244,16 +412,19 @@ const pushDiffs = async (chatId, before, after) => {
   }
 
   for (const relPath of toDelete) {
-    const leaseRes = await workerFetch("/lease", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: relPath, holder, ttlMs: 30000 }),
-    });
-    if (!leaseRes.ok || !leaseRes.body?.ok) {
-      throw new Error(`delete lease failed for ${relPath}: ${JSON.stringify(leaseRes.body)}`);
+    const beforeHash = before.get(relPath);
+    const expectedEtag = beforeHash !== undefined ? beforeHash.slice(0, 32) : null;
+    const leaseRes = await acquireLease(relPath, holder);
+    if (!leaseRes?.ok || !leaseRes.body?.ok) {
+      throw new Error(`delete lease failed for ${relPath}: ${JSON.stringify(leaseRes?.body)}`);
     }
     try {
       if (leaseRes.body.etag !== null) {
+        if (expectedEtag !== null && leaseRes.body.etag !== expectedEtag) {
+          throw new Error(
+            `delete failed (409 stale) for ${relPath}: currentEtag=${leaseRes.body.etag} expectedEtag=${expectedEtag}`,
+          );
+        }
         const delRes = await workerFetch("/file", {
           method: "DELETE",
           headers: { "content-type": "application/json" },
@@ -565,6 +736,7 @@ const handleJob = async (job) => {
   try {
     mkdirSync(config.repoPath, { recursive: true });
     await pullLatest();
+    await syncLinkedWorkspaces();
     const before = snapshotRepo(config.repoPath);
     const result = await runOpencodeJob(job);
 
@@ -607,7 +779,9 @@ let shuttingDown = false;
 const runnerWsUrl = () => {
   const wsBase = config.workerUrl.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
   const base = `${wsBase}/v1/${encodeURIComponent(config.workspace)}/runner`;
-  return config.token.length > 0 ? `${base}?token=${encodeURIComponent(config.token)}` : base;
+  const params = new URLSearchParams({ runnerId: config.runnerId });
+  if (config.token.length > 0) params.set("token", config.token);
+  return `${base}?${params.toString()}`;
 };
 
 const scheduleReconnect = () => {

@@ -22,6 +22,7 @@
   let context = { instructionFiles: [], dashboardPath: null, commands: [], starterPrompts: [] };
   let activeChatId = null;
   let activeChat = null;
+  let streamState = null;
   let currentPath = null;
   let currentEtag = null;
   let subMode = "preview";
@@ -124,7 +125,10 @@
       el(viewId).classList.toggle("is-hidden", !active);
     }
     if (name === "dashboard") loadDashboard();
-    if (name === "share") loadMembers();
+    if (name === "share") {
+      loadMembers();
+      loadLinks();
+    }
   };
 
   const loadFiles = async () => {
@@ -307,9 +311,9 @@
     }
   };
 
-  const openChat = async (id) => {
-    switchTab("chat");
+  const loadActiveChat = async (id) => {
     activeChatId = id;
+    if (streamState && streamState.chatId !== id) streamState = null;
     try {
       activeChat = await api("GET", `/chat?id=${encodeURIComponent(id)}`);
       const meta = activeChat.meta || activeChat.chat || activeChat;
@@ -331,6 +335,15 @@
       const stChip = el("activeChatStatus");
       stChip.textContent = meta.status || "idle";
       stChip.classList.remove("is-hidden");
+      if (meta.status !== "running" && streamState && streamState.chatId === id) {
+        streamState = null;
+      }
+      if (meta.status === "error" && meta.error) {
+        el("chatNotice").textContent = String(meta.error);
+        el("chatNotice").classList.remove("is-hidden");
+      } else {
+        el("chatNotice").classList.add("is-hidden");
+      }
       el("forkChatBtn").classList.remove("is-hidden");
       renderChatMessages();
       renderChatList();
@@ -339,10 +352,51 @@
     }
   };
 
+  const openChat = async (id) => {
+    switchTab("chat");
+    return loadActiveChat(id);
+  };
+
+  const toolLabel = (ev) => ev.title || ev.label || ev.tool || ev.kind || "tool";
+
+  const renderStreamingMessage = () => {
+    if (!activeChatId || !streamState || streamState.chatId !== activeChatId) return;
+    if (!streamState.text && streamState.toolEvents.length === 0) return;
+    const box = el("chatMessages");
+    const existing = el("streamingMsg");
+    if (!existing) {
+      renderChatMessages();
+      return;
+    }
+    const textEl = existing.querySelector(".msg__text");
+    if (textEl) textEl.textContent = streamState.text;
+    const bodyEl = existing.querySelector(".msg__body");
+    if (bodyEl) {
+      let toolsEl = existing.querySelector(".msg__tools");
+      if (streamState.toolEvents.length > 0) {
+        const html = streamState.toolEvents
+          .map((ev) => `<span class="tool-pill">${escapeHtml(toolLabel(ev))}</span>`)
+          .join("");
+        if (!toolsEl) {
+          toolsEl = document.createElement("div");
+          toolsEl.className = "msg__tools";
+          bodyEl.appendChild(toolsEl);
+        }
+        toolsEl.innerHTML = html;
+      }
+    }
+    box.scrollTop = box.scrollHeight;
+  };
+
   const renderChatMessages = () => {
     const box = el("chatMessages");
     const turns = (activeChat && activeChat.turns) || [];
-    if (!activeChatId || turns.length === 0) {
+    const hasStream =
+      activeChatId &&
+      streamState &&
+      streamState.chatId === activeChatId &&
+      (streamState.text.length > 0 || streamState.toolEvents.length > 0);
+    if (!activeChatId || (turns.length === 0 && !hasStream)) {
       const starters = (context.starterPrompts && context.starterPrompts.length > 0)
         ? context.starterPrompts
         : ["Summarize this workspace", "What should I look at first?", "Draft a plan"];
@@ -372,7 +426,7 @@
       const wrap = document.createElement("div");
       wrap.className = `msg msg--${role}`;
       const tools = Array.isArray(t.toolEvents) && t.toolEvents.length > 0
-        ? `<div class="msg__tools">${t.toolEvents.map((ev) => `<span class="tool-pill">${escapeHtml(ev.label || ev.kind)}</span>`).join("")}</div>`
+        ? `<div class="msg__tools">${t.toolEvents.map((ev) => `<span class="tool-pill">${escapeHtml(toolLabel(ev))}</span>`).join("")}</div>`
         : "";
       wrap.innerHTML = `
         <span class="avatar">${escapeHtml((author[0] || "A").toUpperCase())}</span>
@@ -387,17 +441,39 @@
       `;
       box.appendChild(wrap);
     }
+    if (hasStream) {
+      const wrap = document.createElement("div");
+      wrap.id = "streamingMsg";
+      wrap.className = "msg msg--assistant msg--streaming";
+      const tools = streamState.toolEvents.length > 0
+        ? `<div class="msg__tools">${streamState.toolEvents.map((ev) => `<span class="tool-pill">${escapeHtml(toolLabel(ev))}</span>`).join("")}</div>`
+        : "";
+      wrap.innerHTML = `
+        <span class="avatar">A</span>
+        <div class="msg__body">
+          <div class="msg__head">
+            <span class="msg__author">Assistant</span>
+            <span class="msg__time">streaming</span>
+          </div>
+          <div class="msg__text">${escapeHtml(streamState.text)}</div>
+          ${tools}
+        </div>
+      `;
+      box.appendChild(wrap);
+    }
     box.scrollTop = box.scrollHeight;
   };
 
   const startNewChat = () => {
     activeChatId = null;
     activeChat = null;
+    streamState = null;
     el("activeChatTitle").textContent = "New Chat";
     el("activeChatAuthor").classList.add("is-hidden");
     el("activeChatFork").classList.add("is-hidden");
     el("activeChatStatus").classList.add("is-hidden");
     el("forkChatBtn").classList.add("is-hidden");
+    el("chatNotice").classList.add("is-hidden");
     renderChatMessages();
     renderChatList();
     el("chatInput").focus();
@@ -566,23 +642,27 @@
     }
   };
 
+  const applyRunnerStatus = (st) => {
+    const pill = el("runnerPill");
+    pill.classList.remove("pill--online", "pill--running", "pill--offline");
+    if (st && st.online && st.activeJobId) {
+      pill.classList.add("pill--running");
+      el("runnerText").textContent = "runner busy";
+    } else if (st && st.online) {
+      pill.classList.add("pill--online");
+      el("runnerText").textContent = "runner online";
+    } else {
+      pill.classList.add("pill--offline");
+      el("runnerText").textContent = "runner off";
+    }
+  };
+
   const loadRunnerStatus = async () => {
     try {
       const st = await api("GET", "/runner/status");
-      const pill = el("runnerPill");
-      pill.classList.remove("pill--online", "pill--running", "pill--offline");
-      if (st.activeJob) {
-        pill.classList.add("pill--running");
-        el("runnerText").textContent = "runner busy";
-      } else if (st.connected) {
-        pill.classList.add("pill--online");
-        el("runnerText").textContent = "runner online";
-      } else {
-        pill.classList.add("pill--offline");
-        el("runnerText").textContent = "runner off";
-      }
+      applyRunnerStatus(st);
     } catch {
-      el("runnerText").textContent = "runner off";
+      applyRunnerStatus({ online: false, activeJobId: null });
     }
   };
 
@@ -702,6 +782,64 @@
     }
   };
 
+  const loadLinks = async () => {
+    const box = el("linksList");
+    try {
+      const data = await api("GET", "/links");
+      const list = Array.isArray(data.links) ? data.links : [];
+      if (list.length === 0) {
+        box.innerHTML = '<div class="muted">No linked workspaces yet.</div>';
+        return;
+      }
+      box.innerHTML = "";
+      for (const link of list) {
+        const row = document.createElement("div");
+        row.className = "member-row";
+        row.innerHTML = `
+          <div class="member-row__info">
+            <span class="mono-pill">_linked/${escapeHtml(link.alias)}</span>
+            <span class="chip">${escapeHtml(link.target)}</span>
+            <span class="chip chip--mint">read-only</span>
+          </div>
+          <button type="button" class="btn btn--danger btn--sm">Remove</button>
+        `;
+        row.querySelector("button").onclick = async () => {
+          try {
+            await api("DELETE", "/link", { target: link.target });
+            await loadLinks();
+          } catch (err) {
+            el("linkResult").textContent = `Remove failed: ${err.message}`;
+            el("linkResult").classList.remove("is-hidden");
+            setStatus(err.message);
+          }
+        };
+        box.appendChild(row);
+      }
+    } catch (err) {
+      box.innerHTML = `<div class="muted">${escapeHtml(err.message)}</div>`;
+    }
+  };
+
+  const addLink = async () => {
+    const target = el("linkTargetInput").value.trim();
+    const alias = el("linkAliasInput").value.trim();
+    const box = el("linkResult");
+    if (!target) return;
+    try {
+      const payload = alias ? { target, alias } : { target };
+      const res = await api("POST", "/link", payload);
+      const linked = res.link || { alias: alias || target, target };
+      box.textContent = `Linked ${linked.target} at _linked/${linked.alias}/ (read-only)`;
+      box.classList.remove("is-hidden");
+      el("linkTargetInput").value = "";
+      el("linkAliasInput").value = "";
+      await loadLinks();
+    } catch (err) {
+      box.textContent = `Link failed: ${err.message}`;
+      box.classList.remove("is-hidden");
+    }
+  };
+
   const connectPresence = () => {
     if (wsPresence) {
       try { wsPresence.close(); } catch {}
@@ -717,13 +855,49 @@
         if (msg.type === "roster") {
           rosterMembers = msg.members || [];
           renderRoster();
-        } else if (msg.type === "chat_update" || msg.type === "turn_done" || msg.type === "turn_error") {
-          loadChats();
-          if (activeChatId && (!msg.chatId || msg.chatId === activeChatId)) {
-            openChat(activeChatId);
+        } else if (msg.type === "chat_event") {
+          const evType = msg.event;
+          const meta = msg.meta || {};
+          if (evType === "chunk") {
+            if (activeChatId && msg.chatId === activeChatId) {
+              const jobId = meta.jobId || null;
+              if (!streamState || streamState.chatId !== msg.chatId || (jobId && streamState.jobId !== jobId)) {
+                streamState = { chatId: msg.chatId, jobId, text: "", toolEvents: [] };
+              }
+              if (typeof meta.text === "string" && meta.text.length > 0) {
+                streamState.text += meta.text;
+              }
+              if (Array.isArray(meta.toolEvents) && meta.toolEvents.length > 0) {
+                streamState.toolEvents.push(...meta.toolEvents);
+              }
+              const stChip = el("activeChatStatus");
+              stChip.textContent = "running";
+              stChip.classList.remove("is-hidden");
+              renderStreamingMessage();
+            }
+          } else if (evType === "updated" || evType === "done" || evType === "error") {
+            if (
+              streamState &&
+              streamState.chatId === msg.chatId &&
+              (evType === "done" || evType === "error" || (evType === "updated" && meta.status && meta.status !== "running"))
+            ) {
+              streamState = null;
+            }
+            loadChats();
+            loadRunnerStatus();
+            if (evType === "done") loadFiles();
+            if (activeChatId && (!msg.chatId || msg.chatId === activeChatId)) {
+              if (evType === "error" && meta.error) {
+                el("chatNotice").textContent = String(meta.error);
+                el("chatNotice").classList.remove("is-hidden");
+              } else if (evType === "done") {
+                el("chatNotice").classList.add("is-hidden");
+              }
+              loadActiveChat(activeChatId);
+            }
           }
         } else if (msg.type === "runner_status") {
-          loadRunnerStatus();
+          applyRunnerStatus(msg);
         }
       } catch {}
     };
@@ -757,9 +931,18 @@
     currentEtag = null;
     activeChatId = null;
     activeChat = null;
+    streamState = null;
+    el("linkResult").classList.add("is-hidden");
+    el("inviteResult").classList.add("is-hidden");
+    el("cloneResult").classList.add("is-hidden");
+    el("zipResult").classList.add("is-hidden");
     setUserHeader();
     connectPresence();
-    await Promise.all([loadFiles(), loadContext(), loadChats(), loadRunnerStatus()]);
+    const tasks = [loadFiles(), loadContext(), loadChats(), loadRunnerStatus()];
+    if (!el("shareView").classList.contains("is-hidden")) {
+      tasks.push(loadMembers(), loadLinks());
+    }
+    await Promise.all(tasks);
     renderChatMessages();
   };
 
@@ -813,6 +996,9 @@
   el("shareZipImport").onchange = (e) => importZip(e.target.files[0]);
   el("cloneBtn").onclick = cloneWorkspace;
   el("inviteCreateBtn").onclick = createInvite;
+  el("linkAddBtn").onclick = addLink;
+  el("linkTargetInput").onkeydown = (e) => { if (e.key === "Enter") addLink(); };
+  el("linkAliasInput").onkeydown = (e) => { if (e.key === "Enter") addLink(); };
 
   setUserHeader();
   switchWorkspace(workspace);

@@ -271,7 +271,10 @@ export class ChatStore {
     } catch {
       return null;
     }
-    return parseDocument(parsed);
+    const doc = parseDocument(parsed);
+    if (doc === null) return null;
+    const meta = await this.readMeta(chatId);
+    return meta === null ? doc : { meta, turns: doc.turns };
   }
 
   async createChat(input: {

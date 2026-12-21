@@ -8,7 +8,7 @@
     "types": "wrangler types",
     "build:ui": "node scripts/build-ui.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node test/lease.test.mjs && node test/committer.test.mjs && node test/presence.test.mjs && node test/r2split.test.mjs && node test/client-guardrails.test.mjs && node test/guardrails.test.mjs && node test/meter-invariants.test.mjs && node test/chat-fork.test.mjs && node test/runner.test.mjs && node test/edubaware.test.mjs",
+    "test": "node test/lease.test.mjs && node test/committer.test.mjs && node test/presence.test.mjs && node test/r2split.test.mjs && node test/client-guardrails.test.mjs && node test/guardrails.test.mjs && node test/meter-invariants.test.mjs && node test/chat-fork.test.mjs && node test/runner.test.mjs && node test/edubaware.test.mjs && node test/ui-wiring.test.mjs && node test/multi-runner.test.mjs && node test/linked-workspaces.test.mjs",
     "committer": "node committer/committer.mjs run",
     "verify": "node committer/committer.mjs verify",
     "usage": "node guardrails/usage.mjs"

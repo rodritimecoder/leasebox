@@ -1,5 +1,6 @@
 export type RunnerAttachment = {
   role: "runner";
+  runnerId: string;
   connectedAt: number;
   activeJobId: string | null;
 };
@@ -8,6 +9,7 @@ export type RunnerStatus = {
   online: boolean;
   connectedAt: number | null;
   activeJobId: string | null;
+  runners: Array<{ runnerId: string; connectedAt: number; activeJobId: string | null }>;
 };
 
 export type ToolEvent = {
@@ -84,6 +86,9 @@ export type RunnerHubDeps = {
 
 const JOB_PREFIX = "rjob:";
 const CHAT_PREFIX = "chat:";
+const CHAT_AFFINITY_PREFIX = "raff:chat:";
+const SESSION_AFFINITY_PREFIX = "raff:ses:";
+const RUNNER_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const CHUNK_THROTTLE_MS = 400;
 
 export const isRunnerAttachment = (att: unknown): att is RunnerAttachment =>
@@ -137,12 +142,18 @@ export class RunnerHub {
   async status(): Promise<RunnerStatus> {
     const runners = this.runnerSockets();
     if (runners.length === 0) {
-      return { online: false, connectedAt: null, activeJobId: null };
+      return { online: false, connectedAt: null, activeJobId: null, runners: [] };
     }
+    const runnersList: Array<{ runnerId: string; connectedAt: number; activeJobId: string | null }> = [];
     let chosen: RunnerAttachment | null = null;
     for (const ws of runners) {
       const att = ws.deserializeAttachment() as RunnerAttachment | null;
       if (att === null) continue;
+      runnersList.push({
+        runnerId: att.runnerId,
+        connectedAt: att.connectedAt,
+        activeJobId: att.activeJobId,
+      });
       const attBusy = att.activeJobId !== null;
       const chosenBusy = chosen !== null && chosen.activeJobId !== null;
       if (
@@ -153,13 +164,15 @@ export class RunnerHub {
         chosen = att;
       }
     }
+    runnersList.sort((a, b) => a.connectedAt - b.connectedAt);
     if (chosen === null) {
-      return { online: false, connectedAt: null, activeJobId: null };
+      return { online: false, connectedAt: null, activeJobId: null, runners: [] };
     }
     return {
       online: true,
       connectedAt: chosen.connectedAt,
       activeJobId: chosen.activeJobId,
+      runners: runnersList,
     };
   }
 
@@ -167,24 +180,67 @@ export class RunnerHub {
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("expected a websocket upgrade", { status: 426 });
     }
+    const url = new URL(request.url);
+    const rawRunnerId = url.searchParams.get("runnerId")?.trim() ?? "";
+    const runnerId = RUNNER_ID_RE.test(rawRunnerId)
+      ? rawRunnerId
+      : `runner-${crypto.randomUUID().slice(0, 8)}`;
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
     this.deps.acceptWebSocket(server, ["runner"]);
     const attachment: RunnerAttachment = {
       role: "runner",
+      runnerId,
       connectedAt: Date.now(),
       activeJobId: null,
     };
     server.serializeAttachment(attachment);
+    const st = await this.status();
     await this.broadcastPresence({
       type: "runner_status",
-      online: true,
-      connectedAt: attachment.connectedAt,
-      activeJobId: null,
+      online: st.online,
+      connectedAt: st.connectedAt,
+      activeJobId: st.activeJobId,
     });
     await this.dispatchNext();
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private async recordAffinity(
+    runnerId: string,
+    chatId: string,
+    opencodeSessionId?: string | null,
+  ): Promise<void> {
+    await this.deps.storage.put<string>(`${CHAT_AFFINITY_PREFIX}${chatId}`, runnerId);
+    if (typeof opencodeSessionId === "string" && opencodeSessionId.length > 0) {
+      await this.deps.storage.put<string>(
+        `${SESSION_AFFINITY_PREFIX}${opencodeSessionId}`,
+        runnerId,
+      );
+    }
+  }
+
+  private async preferredRunnerFor(job: TurnJob): Promise<string | null> {
+    if (typeof job.opencodeSessionId === "string" && job.opencodeSessionId.length > 0) {
+      const bySession = await this.deps.storage.get<string>(
+        `${SESSION_AFFINITY_PREFIX}${job.opencodeSessionId}`,
+      );
+      if (typeof bySession === "string" && bySession.length > 0) return bySession;
+    }
+    const byChat = await this.deps.storage.get<string>(`${CHAT_AFFINITY_PREFIX}${job.chatId}`);
+    if (typeof byChat === "string" && byChat.length > 0) return byChat;
+    if (
+      job.isForkFirstTurn === true &&
+      typeof job.parentSessionId === "string" &&
+      job.parentSessionId.length > 0
+    ) {
+      const byParent = await this.deps.storage.get<string>(
+        `${SESSION_AFFINITY_PREFIX}${job.parentSessionId}`,
+      );
+      if (typeof byParent === "string" && byParent.length > 0) return byParent;
+    }
+    return null;
   }
 
   async enqueueJob(job: TurnJob): Promise<{ ok: true; job: TurnJob; dispatched: boolean }> {
@@ -198,46 +254,77 @@ export class RunnerHub {
     return { ok: true, job, dispatched };
   }
 
-  async dispatchNext(): Promise<boolean> {
-    const runners = this.runnerSockets();
+  async dispatchNext(exclude?: WebSocket): Promise<boolean> {
+    const runners = this.runnerSockets().filter((ws) => ws !== exclude);
     if (runners.length === 0) return false;
 
-    let idleSocket: WebSocket | null = null;
-    let idleAttachment: RunnerAttachment | null = null;
+    const connectedRunnerIds = new Set<string>();
+    const idleRunners: Array<{ ws: WebSocket; att: RunnerAttachment }> = [];
     for (const ws of runners) {
       const att = ws.deserializeAttachment() as RunnerAttachment | null;
-      if (att !== null && att.activeJobId === null) {
-        idleSocket = ws;
-        idleAttachment = att;
+      if (att === null) continue;
+      connectedRunnerIds.add(att.runnerId);
+      if (att.activeJobId === null) {
+        idleRunners.push({ ws, att });
       }
     }
-    if (idleSocket === null || idleAttachment === null) return false;
+    if (idleRunners.length === 0) return false;
+    idleRunners.sort((a, b) => a.att.connectedAt - b.att.connectedAt);
 
     const stored = await this.deps.storage.list<StoredJob>({ prefix: JOB_PREFIX });
     const queued = [...stored.values()]
       .filter((entry) => entry.status === "queued")
       .sort((a, b) => a.enqueuedAt - b.enqueuedAt);
 
-    const next = queued[0];
-    if (next === undefined) return false;
+    let dispatchedAny = false;
+    for (const entry of queued) {
+      if (idleRunners.length === 0) break;
+      const preferredId = await this.preferredRunnerFor(entry.job);
+      let chosenIdx = -1;
+      if (preferredId !== null) {
+        for (let i = idleRunners.length - 1; i >= 0; i -= 1) {
+          const candidate = idleRunners[i];
+          if (candidate !== undefined && candidate.att.runnerId === preferredId) {
+            chosenIdx = i;
+            break;
+          }
+        }
+        if (chosenIdx === -1) {
+          if (connectedRunnerIds.has(preferredId)) {
+            continue;
+          }
+          chosenIdx = 0;
+        }
+      } else {
+        chosenIdx = 0;
+      }
 
-    const updatedJob: StoredJob = { ...next, status: "running" };
-    await this.deps.storage.put<StoredJob>(`${JOB_PREFIX}${next.job.jobId}`, updatedJob);
+      const picked = idleRunners.splice(chosenIdx, 1)[0];
+      if (picked === undefined) break;
 
-    const updatedAtt: RunnerAttachment = {
-      ...idleAttachment,
-      activeJobId: next.job.jobId,
-    };
-    idleSocket.serializeAttachment(updatedAtt);
+      const updatedJob: StoredJob = { ...entry, status: "running" };
+      await this.deps.storage.put<StoredJob>(`${JOB_PREFIX}${entry.job.jobId}`, updatedJob);
 
-    try {
-      idleSocket.send(JSON.stringify({ type: "job", job: next.job }));
-      return true;
-    } catch {
-      await this.deps.storage.put<StoredJob>(`${JOB_PREFIX}${next.job.jobId}`, next);
-      idleSocket.serializeAttachment({ ...idleAttachment, activeJobId: null });
-      return false;
+      const updatedAtt: RunnerAttachment = {
+        ...picked.att,
+        activeJobId: entry.job.jobId,
+      };
+      picked.ws.serializeAttachment(updatedAtt);
+
+      try {
+        picked.ws.send(JSON.stringify({ type: "job", job: entry.job }));
+        await this.recordAffinity(
+          picked.att.runnerId,
+          entry.job.chatId,
+          entry.job.opencodeSessionId,
+        );
+        dispatchedAny = true;
+      } catch {
+        await this.deps.storage.put<StoredJob>(`${JOB_PREFIX}${entry.job.jobId}`, entry);
+        picked.ws.serializeAttachment({ ...picked.att, activeJobId: null });
+      }
     }
+    return dispatchedAny;
   }
 
   async handleMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -318,7 +405,14 @@ export class RunnerHub {
     let chosen: RunnerAttachment | null = null;
     for (const s of remaining) {
       const other = s.deserializeAttachment() as RunnerAttachment | null;
-      if (other !== null && (chosen === null || other.connectedAt >= chosen.connectedAt)) {
+      if (other === null) continue;
+      const otherBusy = other.activeJobId !== null;
+      const chosenBusy = chosen !== null && chosen.activeJobId !== null;
+      if (
+        chosen === null ||
+        (otherBusy && !chosenBusy) ||
+        (otherBusy === chosenBusy && other.connectedAt >= chosen.connectedAt)
+      ) {
         chosen = other;
       }
     }
@@ -328,6 +422,7 @@ export class RunnerHub {
       connectedAt: chosen?.connectedAt ?? null,
       activeJobId: chosen?.activeJobId ?? null,
     });
+    await this.dispatchNext(ws);
   }
 
   private clearChunkBuffer(chatId: string): void {
@@ -425,6 +520,10 @@ export class RunnerHub {
     toolEvents: ToolEvent[],
   ): Promise<void> {
     this.clearChunkBuffer(chatId);
+    const att = ws.deserializeAttachment() as RunnerAttachment | null;
+    if (att !== null && typeof att.runnerId === "string" && att.runnerId.length > 0) {
+      await this.recordAffinity(att.runnerId, chatId, opencodeSessionId);
+    }
     this.releaseRunnerSocket(ws, jobId);
     await this.deps.storage.delete(`${JOB_PREFIX}${jobId}`);
 
