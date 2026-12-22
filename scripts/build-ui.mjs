@@ -13,6 +13,19 @@ const bundled = html
 
 const escaped = JSON.stringify(bundled);
 const output = `export const PRESENCE_PAGE: string = ${escaped};\n`;
+const outPath = resolve(root, "src/ui.ts");
 
-writeFileSync(resolve(root, "src/ui.ts"), output, "utf8");
-console.log(`Built src/ui.ts (${bundled.length} bytes HTML bundle)`);
+if (process.argv.includes("--check")) {
+  let current = "";
+  try {
+    current = readFileSync(outPath, "utf8");
+  } catch {}
+  if (current !== output) {
+    console.error("src/ui.ts is out of date with web/ sources; run `npm run build:ui`");
+    process.exit(1);
+  }
+  console.log("OK src/ui.ts matches web/ sources");
+} else {
+  writeFileSync(outPath, output, "utf8");
+  console.log(`Built src/ui.ts (${bundled.length} bytes HTML bundle)`);
+}
